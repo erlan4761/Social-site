@@ -3,12 +3,14 @@ import type { FormEvent } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { api, ApiError, type ArchiveMonth, type BlockedUser, type User, type Post } from '../api';
 import { ArchivePanel } from '../components/ArchivePanel';
+import { LoginLink } from '../components/LoginLink';
 import { Monogram } from '../components/Monogram';
 import { FollowListDialog, type FollowSide } from '../components/FollowListDialog';
 import { PostRow } from '../components/PostRow';
 import { Icon } from '../components/Icon';
 import { LINKS_MAX, linkLabel, normalizeLinks } from '../profileLinks';
 import { ReportDialog } from '../components/ReportDialog';
+import { usePageTitle } from '../pageTitle';
 import { useSession } from '../session';
 import { joinedOn, monthLabel, plural, yearOf } from '../time';
 import { formatPhone } from '../phone';
@@ -42,6 +44,7 @@ export function Profile() {
   // и перезагрузка страницы показывали бы не то, что обещает ссылка.
   const [params, setParams] = useSearchParams();
   const period = params.get('period') ?? '';
+  usePageTitle(profile?.displayName ?? '');
   const stream = usePostStream({ author: username, period: period || undefined, reloadKey });
 
   /** Пуск с `null` снимает фильтр. Не `replace`: «назад» обязан вернуть ленту целиком. */
@@ -67,6 +70,22 @@ export function Profile() {
       cancelled = true;
     };
   }, [username, reloadKey]);
+
+  // «Заполнить» из подсказки новичку ведёт сразу в форму. Признак тут же уходит
+  // из адреса: иначе «назад» и перезагрузка снова открывали бы правку.
+  const wantsEdit = params.has('edit');
+  const mine = me != null && profile?.id === me.id;
+  useEffect(() => {
+    if (!wantsEdit || !profile) return;
+    if (mine) setEditing(true);
+    setParams(
+      (prev) => {
+        prev.delete('edit');
+        return prev;
+      },
+      { replace: true },
+    );
+  }, [wantsEdit, mine, profile, setParams]);
 
   useEffect(() => {
     let cancelled = false;
@@ -345,6 +364,8 @@ export function Profile() {
                       </Link>
                     )}
                   </>
+                ) : !me ? (
+                  <LoginLink className="btn">Войти, чтобы подписаться</LoginLink>
                 ) : (
                   <>
                     {!profile.blockedByMe && !profile.blocksMe && (
@@ -463,10 +484,15 @@ export function Profile() {
               Выберите другой месяц в архиве или вернитесь ко всей ленте.
             </p>
           ) : (
-            <p className="empty">
+            <div className="empty">
               <strong>{isMe ? 'Вы ещё ничего не написали.' : 'Постов пока нет.'}</strong>
               {isMe ? 'Первая запись появится здесь.' : 'Загляните позже.'}
-            </p>
+              {isMe && (
+                <Link className="btn small empty-action" to="/" state={{ compose: true }}>
+                  Написать первую запись
+                </Link>
+              )}
+            </div>
           )
         ) : (
           [...(showPinned ? [pinned] : []), ...listed].map((post) => (

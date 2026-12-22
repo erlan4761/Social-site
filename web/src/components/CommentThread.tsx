@@ -4,6 +4,7 @@ import { Link } from 'react-router-dom';
 import { api, ApiError, type Comment } from '../api';
 import { useSession } from '../session';
 import { timeAgo, fullDate } from '../time';
+import { LoginLink } from './LoginLink';
 import { Monogram } from './Monogram';
 import { PostText } from './PostText';
 import { ReportDialog } from './ReportDialog';
@@ -168,7 +169,7 @@ export function CommentThread({ postId, postAuthorId, onCountChange }: Props) {
       {comments === null ? (
         <p className="thread-empty">Загружаю ответы…</p>
       ) : comments.length === 0 ? (
-        <p className="thread-empty">Ответов пока нет. Напишите первый.</p>
+        <p className="thread-empty">{user ? 'Ответов пока нет. Напишите первый.' : 'Ответов пока нет.'}</p>
       ) : (
         threadsOf(comments).map(({ root, replies }) => (
           <Fragment key={root.id}>
@@ -176,6 +177,12 @@ export function CommentThread({ postId, postAuthorId, onCountChange }: Props) {
             {replies.length > 0 && <div className="comment-replies">{replies.map((r) => renderComment(r, root))}</div>}
           </Fragment>
         ))
+      )}
+
+      {!user && (
+        <p className="comment-guest">
+          <LoginLink>Войдите</LoginLink>, чтобы ответить.
+        </p>
       )}
 
       {user && (

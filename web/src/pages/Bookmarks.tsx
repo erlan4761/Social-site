@@ -4,6 +4,7 @@ import type { Post } from '../api';
 import { PostRow } from '../components/PostRow';
 import { useSession } from '../session';
 import { usePostStream } from '../usePostStream';
+import { usePageTitle } from '../pageTitle';
 
 /**
  * Свои закладки. Список листается по времени сохранения, а не по времени
@@ -12,6 +13,7 @@ import { usePostStream } from '../usePostStream';
  * возвращает серверу тот же курсор, что получил.
  */
 export function Bookmarks() {
+  usePageTitle('Закладки');
   const { user } = useSession();
   const stream = usePostStream({ source: 'bookmarks' });
   // Снятая закладка убирается из списка на месте: перезагружать страницу ради

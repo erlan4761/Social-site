@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api, type TagStat } from '../api';
 import { tagPath } from '../hashtags';
@@ -8,7 +8,8 @@ import { plural } from '../time';
  * Популярные теги за неделю — строкой ссылок. Пусто — блока нет вовсе:
  * заголовок над пустотой обещал бы то, чего нет. `skip` — тег текущей страницы.
  */
-export function TrendingTags({ skip, title = 'Популярные теги' }: { skip?: string; title?: string }) {
+export function TrendingTags({ skip, title = 'Популярные теги', variant = 'plain' }: { skip?: string; title?: string; variant?: 'plain' | 'aside' }) {
+  const titleId = useId();
   const [tags, setTags] = useState<TagStat[] | null>(null);
 
   useEffect(() => {
@@ -29,8 +30,8 @@ export function TrendingTags({ skip, title = 'Популярные теги' }: 
   const shown = (tags ?? []).filter((t) => t.tag !== skip);
   if (shown.length === 0) return null;
   return (
-    <section className="tag-cloud" aria-labelledby="tag-cloud-title">
-      <h2 className="search-section-title" id="tag-cloud-title">
+    <section className={variant === 'aside' ? 'aside-card' : 'tag-cloud'} aria-labelledby={titleId}>
+      <h2 className={variant === 'aside' ? 'aside-title' : 'search-section-title'} id={titleId}>
         {title}
       </h2>
       <ul className="tag-chips">

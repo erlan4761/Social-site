@@ -2,10 +2,12 @@ import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { api, ApiError } from '../api';
+import { usePageTitle } from '../pageTitle';
 
 type Status = 'checking' | 'valid' | 'invalid' | 'done';
 
 export function ResetPassword() {
+  usePageTitle('Новый пароль');
   const { token = '' } = useParams();
   const [status, setStatus] = useState<Status>('checking');
   const [password, setPassword] = useState('');

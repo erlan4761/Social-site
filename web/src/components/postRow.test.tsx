@@ -232,3 +232,25 @@ describe('ветки записей', () => {
     expect(menuLabels()).not.toContain('Продолжить');
   });
 });
+
+describe('ссылка на запись', () => {
+  const clipboard = (writeText: () => Promise<void>) => Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+
+  it('«Скопировать ссылку» кладёт полный адрес в буфер', async () => {
+    const write = vi.fn().mockResolvedValue(undefined);
+    clipboard(write);
+    show(post());
+    const link = menuItem('Скопировать ссылку');
+    await act(async () => void fireEvent.click(link));
+    expect(write).toHaveBeenCalledWith(`${window.location.origin}/p/5`);
+    expect(screen.getByRole('status')).toHaveTextContent('Ссылка скопирована');
+  });
+
+  it('буфер недоступен — ссылка показана текстом', async () => {
+    clipboard(() => Promise.reject(new Error('нет доступа')));
+    show(post());
+    const link = menuItem('Скопировать ссылку');
+    await act(async () => void fireEvent.click(link));
+    expect(screen.getByRole('status')).toHaveTextContent('/p/5');
+  });
+});

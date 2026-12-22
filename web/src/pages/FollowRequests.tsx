@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { api, ApiError, type FollowRequest } from '../api';
 import { Monogram } from '../components/Monogram';
 import { timeAgo } from '../time';
+import { usePageTitle } from '../pageTitle';
 
 /**
  * Заявки на подписку — у закрытого профиля. «Принять» — человек становится
@@ -10,6 +11,7 @@ import { timeAgo } from '../time';
  * как и везде, не сообщают.
  */
 export function FollowRequests() {
+  usePageTitle('Заявки на подписку');
   const [list, setList] = useState<FollowRequest[] | null>(null);
   const [busy, setBusy] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);

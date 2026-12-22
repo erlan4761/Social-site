@@ -1,10 +1,15 @@
-import { Fragment, useCallback, useState } from 'react';
+import { Fragment, useCallback, useEffect, useState } from 'react';
+import { useLocation } from 'react-router-dom';
+import type { Post } from '../api';
 import { Composer } from '../components/Composer';
 import { PostRow } from '../components/PostRow';
 import { SuggestedPeople } from '../components/SuggestedPeople';
 import { ScheduledPostsBar } from '../components/ScheduledPosts';
 import { FollowedTags } from '../components/FollowedTags';
+import { FirstSteps, focusComposer } from '../components/FirstSteps';
+import { usePageTitle } from '../pageTitle';
 import { useSession } from '../session';
+import { useMedia, WIDE } from '../useMedia';
 import { usePostStream } from '../usePostStream';
 
 type Tab = 'all' | 'following';
@@ -17,6 +22,21 @@ export function Feed() {
   const [queueVersion, setQueueVersion] = useState(0);
   const stream = usePostStream(tab === 'following' ? { feed: 'following', reloadKey } : { reloadKey });
   const onDue = useCallback(() => setReloadKey((k) => k + 1), []);
+  /** Своя новая запись — повод пересчитать «С чего начать». */
+  const [published, setPublished] = useState(0);
+  const onPublished = (post: Post) => {
+    stream.prepend(post);
+    setPublished((n) => n + 1);
+  };
+  // На широком экране «Кого почитать» стоит в правой колонке — в ленте был бы повтор.
+  const wide = useMedia(WIDE);
+  usePageTitle('Лента');
+
+  // «Написать первую запись» из пустого профиля приводит сюда — сразу к полю.
+  const compose = Boolean((useLocation().state as { compose?: unknown } | null)?.compose);
+  useEffect(() => {
+    if (compose) focusComposer();
+  }, [compose]);
 
   return (
     <>
@@ -41,8 +61,10 @@ export function Feed() {
         </button>
       </div>
 
+      <FirstSteps version={published} />
+
       <div className="rail">
-        <Composer onPublished={stream.prepend} onScheduled={() => setQueueVersion((v) => v + 1)} />
+        <Composer onPublished={onPublished} onScheduled={() => setQueueVersion((v) => v + 1)} />
         <ScheduledPostsBar version={queueVersion} onPublished={stream.prepend} onDue={onDue} />
         {tab === 'following' && <FollowedTags />}
 
@@ -55,7 +77,7 @@ export function Feed() {
             {tab === 'following' ? (
               <>
                 <strong>В подписках пока пусто.</strong>
-                Загляните во «Все» или начните с тех, кого предлагаем ниже.
+                {wide ? 'Загляните во «Все» или подпишитесь на тех, кого предлагаем справа.' : 'Загляните во «Все» или начните с тех, кого предлагаем ниже.'}
               </>
             ) : (
               <>
@@ -77,11 +99,11 @@ export function Feed() {
                 onPatch={stream.patch}
                 onCreated={stream.prepend}
               />
-              {tab === 'all' && i === Math.min(2, stream.posts.length - 1) && <SuggestedPeople />}
+              {!wide && tab === 'all' && i === Math.min(2, stream.posts.length - 1) && <SuggestedPeople />}
             </Fragment>
           ))
         )}
-        {!stream.loading && stream.posts.length === 0 && tab === 'following' && <SuggestedPeople />}
+        {!wide && !stream.loading && stream.posts.length === 0 && tab === 'following' && <SuggestedPeople />}
       </div>
 
       {stream.hasMore && (

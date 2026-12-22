@@ -4,12 +4,14 @@ import { api, ApiError, type InvitePreview } from '../api';
 import { Monogram } from '../components/Monogram';
 import { PresenceAvatar } from '../components/chat/status';
 import { plural } from '../time';
+import { usePageTitle } from '../pageTitle';
 
 /**
  * Приглашение в группу по ссылке: название и кто внутри — чтобы решить,
  * вступать ли. Переписка откроется только после вступления.
  */
 export function Join() {
+  usePageTitle('Приглашение в группу');
   const { token = '' } = useParams();
   const navigate = useNavigate();
   const [invite, setInvite] = useState<{ chat: InvitePreview; member: boolean } | null>(null);

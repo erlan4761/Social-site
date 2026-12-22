@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { api, ApiError, type Post } from '../api';
 import { PostRow } from '../components/PostRow';
+import { usePageTitle } from '../pageTitle';
 import { useSession } from '../session';
 
 /** Отдельная запись: сюда ведут события «отметил» и «ответил вам». */
@@ -14,6 +15,7 @@ export function PostPage() {
   /** Ветка, если запись в ней, — по порядку; иначе null. */
   const [chain, setChain] = useState<Post[] | null>(null);
   const [loading, setLoading] = useState(true);
+  usePageTitle(post ? `${post.author.displayName}: ${post.body.slice(0, 60) || 'запись'}` : 'Запись');
   const [missing, setMissing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -73,9 +75,11 @@ export function PostPage() {
     <>
       <div className="events-top">
         <h1 className="page-title">Запись</h1>
-        <Link className="btn ghost small" to="/">
-          Вернуться в ленту
-        </Link>
+        {user && (
+          <Link className="btn ghost small" to="/">
+            Вернуться в ленту
+          </Link>
+        )}
       </div>
 
       {error && <p className="error">{error}</p>}

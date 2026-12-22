@@ -7,6 +7,7 @@ import { FoldersDialog } from '../components/FoldersDialog';
 import { NewChannelDialog } from '../components/NewChannelDialog';
 import { NewChatDialog } from '../components/NewChatDialog';
 import { ChannelAvatar, ChatRow, ChannelRow, DmRow } from '../components/messenger/ListRows';
+import { WriteFirst } from '../components/messenger/WriteFirst';
 import { FolderTab } from '../components/messenger/FolderTab';
 import { RowMenu } from '../components/messenger/RowMenu';
 import { fold, folderRow, matches, rows, SAVED_TITLE } from '../components/messenger/rows';
@@ -16,6 +17,7 @@ import { pollEvery, useLive, useLiveConnected } from '../live';
 import { plural } from '../time';
 import { looksLikePhone } from '../phone';
 import type { Row } from '../components/messenger/rows';
+import { usePageTitle } from '../pageTitle';
 
 /** Список обновляется сам: в две колонки он всё время на виду, и новое
  *  сообщение из другого чата должно поднять его наверх без перезагрузки. */
@@ -32,6 +34,7 @@ const rowPath = (row: Row) =>
   row.kind === 'dm' ? `/messages/${row.item.user.username}` : row.kind === 'chat' ? `/messages/c/${row.item.id}` : `/messages/ch/${row.item.handle}`;
 
 export function Messenger() {
+  usePageTitle('Сообщения');
   const { user, refreshBadges } = useSession();
   const navigate = useNavigate();
   const open = useMatch('/messages/:first/*') != null;
@@ -360,10 +363,13 @@ export function Messenger() {
             {shown === null ? (
               !error && <p className="list-note">Загружаю…</p>
             ) : items && items.length === 0 && !q ? (
-              <p className="list-note">
-                <strong>Переписок пока нет.</strong>
-                Найдите человека или канал через поиск выше — или создайте группу.
-              </p>
+              <>
+                <p className="list-note">
+                  <strong>Переписок пока нет.</strong>
+                  Найдите человека или канал через поиск выше — или создайте группу.
+                </p>
+                <WriteFirst />
+              </>
             ) : (
               <>
                 {archiveOpen && !q && shown.length === 0 && (
