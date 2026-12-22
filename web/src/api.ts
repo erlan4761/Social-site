@@ -401,6 +401,8 @@ export type AccountSettings = {
 export type TwoFactorNeeded = { status: 'two-factor'; ticket: string };
 
 /** Код отправлен: через сколько секунд он сгорит и когда можно попросить новый. */
+/** Код ушёл письмом — то же, что CodeSent, только адрес — почта. */
+export type EmailCodeSent = { ok: true; email: string; expiresIn: number; resendIn: number; demoCode?: string };
 export type CodeSent = { ok: true; phone: string; expiresIn: number; resendIn: number; demoCode?: string };
 
 /** Что дальше после верного кода: войти, ввести пароль или придумать логин. */
@@ -614,6 +616,22 @@ const realApi = {
 
   phonePassword: (ticket: string, password: string) =>
     request<{ status: 'signed-in'; user: User } | TwoFactorNeeded>('/auth/phone/password', { method: 'POST', body: body({ ticket, password }) }),
+
+  // ─ То же по почте: код приходит письмом ─────────────────────────────
+
+  /** Чем на этом сервере можно войти: письма и SMS настраиваются отдельно. */
+  authMethods: () => request<{ email: boolean; phone: boolean }>('/auth/methods'),
+
+  emailStart: (email: string) => request<EmailCodeSent>('/auth/email/start', { method: 'POST', body: body({ email }) }),
+
+  emailVerify: (email: string, code: string) =>
+    request<PhoneVerdict>('/auth/email/verify', { method: 'POST', body: body({ email, code }) }),
+
+  emailPassword: (ticket: string, password: string) =>
+    request<{ status: 'signed-in'; user: User } | TwoFactorNeeded>('/auth/email/password', { method: 'POST', body: body({ ticket, password }) }),
+
+  emailSignup: (ticket: string, username: string, displayName: string) =>
+    request<{ user: User }>('/auth/email/signup', { method: 'POST', body: body({ ticket, username, displayName }) }),
 
   /** Второй шаг входа — код из приложения или резервный; вошли резервным — сколько их осталось. */
   twoFactorLogin: (ticket: string, code: string) =>
@@ -1243,7 +1261,7 @@ const realApi = {
     request<{ days: number; ended: number }>('/account/session-ttl', { method: 'PUT', body: body({ days }) }),
 
   /** Код на свой номер для удаления аккаунта без пароля. */
-  deleteCode: () => request<CodeSent>('/account/delete-code', { method: 'POST' }),
+  deleteCode: () => request<Omit<CodeSent, 'phone'> & { via: 'email' | 'phone' }>('/account/delete-code', { method: 'POST' }),
 
   /** Удалить: паролем, а если его нет — кодом из SMS. */
   deleteAccount: (proof: { password: string } | { code: string }) =>

@@ -5,7 +5,7 @@ import { openSession, endOtherSessions, dropUser } from '../model/account';
 import { byId, byName, byEmail, me, requireMe } from '../model/people';
 import { publicUser } from '../model/posts';
 import { notifyLogin } from '../model/notifications';
-import { checkCode, dropTicket, issueTicket, normalizePhone, readTicket, sendCode } from '../model/phone';
+import { checkCode, dropTicket, isEmail, issueTicket, normalizeEmail, normalizePhone, readTicket, sendCode } from '../model/phone';
 import type { PhoneVerdict, TwoFactorNeeded } from '../../api';
 import {
   backupCodesLeft, dropTwoFactorTicket, failTwoFactorTicket, issueBackupCodes, issueTwoFactorTicket, matchTotp, newSecret,
@@ -30,6 +30,68 @@ const findQr = (key: string) => {
   const r = qrRequests.get(key) ?? [...qrRequests.values()].find((x) => x.code === norm);
   return r && r.until > Date.now() ? r : null;
 };
+
+/** Правила входа по коду одни для номера и почты — как codeLogin() на сервере. */
+function verifyCode(address: string, code: string) {
+  checkCode(address, 'login', code);
+  const u = isEmail(address) ? byEmail(address) : db.users.find((x) => x.phone === address);
+  let verdict: PhoneVerdict;
+  if (!u) verdict = { status: 'signup', ticket: issueTicket('signup', address) };
+  else if (u.password) verdict = { status: 'password', ticket: issueTicket('password', address, u.id) };
+  else if (u.bannedAt) return fail(403, 'Аккаунт заблокирован модератором');
+  else if (twoFactorOn(u)) verdict = twoFactorStep(u.id);
+  else {
+    db.meId = u.id;
+    openSession(u.id);
+    notifyLogin(u.id);
+    verdict = { status: 'signed-in', user: publicUser(u) };
+  }
+  return tick(verdict);
+}
+
+function finishPassword(token: string, password: string) {
+  const ticket = readTicket(token, 'password');
+  const u = byId(ticket.userId ?? -1);
+  if (!u || !password || u.password !== password) {
+    ticket.attempts += 1;
+    if (ticket.attempts >= 5) dropTicket(ticket.token);
+    fail(403, 'Пароль не подходит');
+  }
+  dropTicket(ticket.token);
+  if (u!.bannedAt) fail(403, 'Аккаунт заблокирован модератором');
+  if (twoFactorOn(u)) return tick(twoFactorStep(u!.id));
+  db.meId = u!.id;
+  openSession(u!.id);
+  notifyLogin(u!.id);
+  return tick({ status: 'signed-in' as const, user: publicUser(u!) });
+}
+
+function signUp(token: string, rawName: string, displayName: string, by: 'email' | 'phone', findable = false) {
+  const ticket = readTicket(token, 'signup');
+  const address = ticket.phone;
+  if (isEmail(address) !== (by === 'email')) fail(400, 'Вход устарел — начните заново');
+  const username = rawName.trim().toLowerCase();
+  if (!/^[a-z0-9_]{3,20}$/.test(username)) fail(400, 'Имя пользователя: 3–20 символов, только латиница, цифры и _');
+  if (usernameTaken(username)) fail(409, 'Это имя пользователя уже занято');
+  if (by === 'email' ? byEmail(address) : db.users.some((x) => x.phone === address)) {
+    dropTicket(ticket.token);
+    fail(409, by === 'email' ? 'Эта почта уже зарегистрирована — войдите по ней заново' : 'Этот номер уже зарегистрирован — войдите по нему заново');
+  }
+  const u: DbUser = {
+    id: id(), username, displayName: displayName.trim() || username,
+    bio: '', avatarUrl: null, createdAt: new Date().toISOString(), email: by === 'email' ? address : null, password: '',
+    phone: by === 'phone' ? address : null, passwordLogin: false, lastSeenAt: new Date().toISOString(),
+    phoneFind: findable ? 'all' : 'nobody',
+  };
+  db.users.push(u);
+  dropTicket(ticket.token);
+  db.meId = u.id;
+  openSession(u.id);
+  return tick({ user: publicUser(u) });
+}
+
+/** Куда слать код самому владельцу — номер, иначе почта. */
+const contactOf = (u: DbUser) => u.phone || u.email || fail(400, 'Нет ни пароля, ни номера, ни почты — удаление подтвердить нечем');
 
 const PRIVACY_KEYS = ['lastSeen', 'phoneFind', 'phoneShow'] as const;
 const OPTIONS: LastSeenPrivacy[] = ['all', 'follows', 'nobody'];
@@ -83,38 +145,27 @@ export const authApi = {
 
   phoneStart: (raw: string) => tick(sendCode(normalizePhone(raw), 'login')),
 
-  phoneVerify: (raw: string, code: string) => {
-    const phone = normalizePhone(raw);
-    checkCode(phone, 'login', code);
-    const u = db.users.find((x) => x.phone === phone);
-    let verdict: PhoneVerdict;
-    if (!u) verdict = { status: 'signup', ticket: issueTicket('signup', phone) };
-    else if (u.password) verdict = { status: 'password', ticket: issueTicket('password', phone, u.id) };
-    else if (twoFactorOn(u)) verdict = twoFactorStep(u.id);
-    else {
-      db.meId = u.id;
-      openSession(u.id);
-      notifyLogin(u.id);
-      verdict = { status: 'signed-in', user: publicUser(u) };
-    }
-    return tick(verdict);
+  phoneVerify: (raw: string, code: string) => verifyCode(normalizePhone(raw), code),
+
+  phonePassword: finishPassword,
+
+  phoneSignup: (token: string, username: string, displayName: string, findable = false) =>
+    signUp(token, username, displayName, 'phone', findable),
+
+  // ─ Вход по почте ──────────────────────────────────────────────────
+
+  authMethods: () => tick({ email: true, phone: true }),
+
+  emailStart: (raw: string) => {
+    const { phone: email, ...sent } = sendCode(normalizeEmail(raw), 'login');
+    return tick({ ...sent, email });
   },
 
-  phonePassword: (token: string, password: string) => {
-    const ticket = readTicket(token, 'password');
-    const u = byId(ticket.userId ?? -1);
-    if (!u || !password || u.password !== password) {
-      ticket.attempts += 1;
-      if (ticket.attempts >= 5) dropTicket(ticket.token);
-      fail(403, 'Пароль не подходит');
-    }
-    dropTicket(ticket.token);
-    if (twoFactorOn(u)) return tick(twoFactorStep(u!.id));
-    db.meId = u!.id;
-    openSession(u!.id);
-    notifyLogin(u!.id);
-    return tick({ status: 'signed-in' as const, user: publicUser(u!) });
-  },
+  emailVerify: (raw: string, code: string) => verifyCode(normalizeEmail(raw), code),
+
+  emailPassword: finishPassword,
+
+  emailSignup: (token: string, username: string, displayName: string) => signUp(token, username, displayName, 'email'),
 
   twoFactorLogin: (token: string, code: string) => {
     const ticket = readTwoFactorTicket(token);
@@ -171,28 +222,6 @@ export const authApi = {
     if (!twoFactorOn(u)) fail(400, 'Вход с кодом выключен');
     if (!useSecondFactor(u, code)) fail(403, WRONG_CODE);
     return tick({ backupCodes: issueBackupCodes(u) });
-  },
-
-  phoneSignup: (token: string, rawName: string, displayName: string, findable = false) => {
-    const ticket = readTicket(token, 'signup');
-    const username = rawName.trim().toLowerCase();
-    if (!/^[a-z0-9_]{3,20}$/.test(username)) fail(400, 'Имя пользователя: 3–20 символов, только латиница, цифры и _');
-    if (usernameTaken(username)) fail(409, 'Это имя пользователя уже занято');
-    if (db.users.some((x) => x.phone === ticket.phone)) {
-      dropTicket(ticket.token);
-      fail(409, 'Этот номер уже зарегистрирован — войдите по нему заново');
-    }
-    const u: DbUser = {
-      id: id(), username, displayName: displayName.trim() || username,
-      bio: '', avatarUrl: null, createdAt: new Date().toISOString(), email: null, password: '',
-      phone: ticket.phone, passwordLogin: false, lastSeenAt: new Date().toISOString(),
-      phoneFind: findable ? 'all' : 'nobody',
-    };
-    db.users.push(u);
-    dropTicket(ticket.token);
-    db.meId = u.id;
-    openSession(u.id);
-    return tick({ user: publicUser(u) });
   },
 
   login: (input: { username: string; password: string }): Promise<{ user: User; status?: undefined } | TwoFactorNeeded> => {
@@ -297,7 +326,7 @@ export const authApi = {
 
   unlinkPhone: () => {
     const u = requireMe()!;
-    if (u.passwordLogin === false) fail(400, 'Номер — ваш способ входа: его можно сменить, но не убрать');
+    if (u.passwordLogin === false && !u.email) fail(400, 'Номер — ваш способ входа: его можно сменить, но не убрать');
     u.phone = null;
     return tick({ phone: null });
   },
@@ -314,8 +343,8 @@ export const authApi = {
   deleteCode: () => {
     const u = requireMe()!;
     if (u.password) fail(400, 'Удаление подтверждается паролем');
-    if (!u.phone) fail(400, 'Нет ни пароля, ни номера — удаление подтвердить нечем');
-    return tick(sendCode(u.phone!, 'delete', u.id));
+    const contact = contactOf(u);
+    return tick({ ...sendCode(contact, 'delete', u.id), via: isEmail(contact) ? ('email' as const) : ('phone' as const) });
   },
 
   /** Выгрузка в витрине — из памяти вкладки, в том же формате, что на сервере. */
@@ -428,8 +457,7 @@ export const authApi = {
     if (u.password) {
       if (!('password' in proof) || u.password !== proof.password) fail(403, 'Пароль не подходит');
     } else {
-      if (!u.phone) fail(400, 'Нет ни пароля, ни номера — удаление подтвердить нечем');
-      checkCode(u.phone!, 'delete', 'code' in proof ? proof.code : '', u.id);
+      checkCode(contactOf(u), 'delete', 'code' in proof ? proof.code : '', u.id);
     }
     dropUser(u.id);
     db.meId = null;

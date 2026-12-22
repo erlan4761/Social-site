@@ -258,7 +258,9 @@ function PhoneBlock({ account, onChange }: { account: AccountSettings; onChange:
         {account.phone
           ? account.passwordLogin
             ? `Привязан ${formatPhone(account.phone)}: входить можно и по нему, как в Телеграме, — вторым шагом спросят пароль.`
-            : `${formatPhone(account.phone)} — ваш вход в аккаунт. Его можно сменить на другой, но не убрать.`
+            : account.email
+              ? `Привязан ${formatPhone(account.phone)}: входить можно и по нему, и по почте.`
+              : `${formatPhone(account.phone)} — ваш вход в аккаунт. Его можно сменить на другой, но не убрать.`
           : 'Привяжите номер — сможете входить по нему кодом из SMS, как в Телеграме.'}
       </p>
       {error && <p className="error">{error}</p>}
@@ -268,7 +270,7 @@ function PhoneBlock({ account, onChange }: { account: AccountSettings; onChange:
           <button className="btn ghost" type="button" onClick={() => setStep('phone')}>
             {account.phone ? 'Сменить номер' : 'Привязать номер'}
           </button>
-          {account.phone && account.passwordLogin && (
+          {account.phone && (account.passwordLogin || account.email) && (
             <button className="btn ghost" type="button" disabled={busy} onClick={() => void run(async () => {
               await api.unlinkPhone();
               onChange();
@@ -918,7 +920,7 @@ function DeleteAccount({ account }: { account: AccountSettings }) {
   );
 }
 
-/** Подтверждение — паролем, а у аккаунта по номеру без пароля — кодом из SMS. */
+/** Подтверждение — паролем, а у аккаунта без пароля — кодом из SMS или письма. */
 function DeleteDialog({ account, onClose }: { account: AccountSettings; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const titleId = useId();
@@ -926,7 +928,7 @@ function DeleteDialog({ account, onClose }: { account: AccountSettings; onClose:
   const navigate = useNavigate();
   const [password, setPassword] = useState('');
   const [code, setCode] = useState('');
-  const [codeSent, setCodeSent] = useState<{ demoCode?: string } | null>(null);
+  const [codeSent, setCodeSent] = useState<{ via: 'email' | 'phone'; demoCode?: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const byCode = !account.hasPassword;
@@ -936,7 +938,7 @@ function DeleteDialog({ account, onClose }: { account: AccountSettings; onClose:
     setError(null);
     try {
       const res = await api.deleteCode();
-      setCodeSent({ demoCode: res.demoCode });
+      setCodeSent({ via: res.via, demoCode: res.demoCode });
     } catch (err) {
       setError(errorText(err, 'Не удалось отправить код'));
     } finally {
@@ -994,11 +996,15 @@ function DeleteDialog({ account, onClose }: { account: AccountSettings; onClose:
             <>
               {codeSent.demoCode && (
                 <p className="auth-demo" role="status">
-                  В витрине SMS не отправляются — вот код: <strong>{codeSent.demoCode}</strong>
+                  В демо коды не отправляются — вот он: <strong>{codeSent.demoCode}</strong>
                 </p>
               )}
               <label className="field">
-                <span>Код из SMS на {account.phone ? formatPhone(account.phone) : 'ваш номер'}</span>
+                <span>
+                  {codeSent.via === 'email'
+                    ? `Код из письма на ${account.email ?? 'вашу почту'}`
+                    : `Код из SMS на ${account.phone ? formatPhone(account.phone) : 'ваш номер'}`}
+                </span>
                 <input
                   className="code-input"
                   value={code}
@@ -1013,7 +1019,7 @@ function DeleteDialog({ account, onClose }: { account: AccountSettings; onClose:
             </>
           ) : (
             <p className="settings-note">
-              Подтвердите удаление кодом из SMS.{' '}
+              Подтвердите удаление кодом — пришлём его на ваш {account.phone ? 'номер' : 'адрес почты'}.{' '}
               <button className="btn link" type="button" disabled={busy} onClick={() => void requestCode()}>
                 Отправить код
               </button>

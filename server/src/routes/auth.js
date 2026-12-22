@@ -10,7 +10,8 @@ import {
   backupCodesLeft, dropTwoFactorTicket, failTwoFactorTicket, issueTwoFactorTicket, readTwoFactorTicket, twoFactorOn,
   useSecondFactor,
 } from '../twoFactor.js';
-import { PUBLIC_URL, sendMail } from '../email.js';
+import { PUBLIC_URL, mailConfigured, sendMail } from '../email.js';
+import { smsConfigured } from '../sms.js';
 import * as v from '../validate.js';
 
 export const router = Router();
@@ -18,12 +19,17 @@ export const router = Router();
 const RESET_TTL_MS = 30 * 60_000;
 
 /**
- * Регистрация по логину и почте закрыта: новые аккаунты — только по номеру
- * телефона (routes/phone.js). Ответ 410 и подсказка, куда идти, — для старых
+ * Регистрация по логину и паролю закрыта: новые аккаунты — по коду на почту
+ * или номер телефона (routes/codeLogin.js). Ответ 410 и подсказка, куда идти, — для старых
  * клиентов и для тех, кто стучится сюда напрямую.
  */
 router.post('/register', (_req, res) => {
-  res.status(410).json({ error: 'Регистрация — только по номеру телефона' });
+  res.status(410).json({ error: 'Регистрация — по коду на почту или номер телефона' });
+});
+
+/** Чем здесь можно войти: экран входа не предлагает то, что сервер не настроил. */
+router.get('/methods', (_req, res) => {
+  res.json({ email: mailConfigured, phone: smsConfigured });
 });
 
 router.post('/login', async (req, res, next) => {
