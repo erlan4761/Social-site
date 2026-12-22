@@ -9,42 +9,31 @@
    Открытая переписка — это .pane* в messaging.css, другой экран; класс
    назван иначе, чтобы два «треда» не путались.
 
-   FE-03 заменяет «хребет» (.rail, .rail-row) карточками; вертикальная
-   линия остаётся только в ветке комментариев, где она означает вложенность.
+   Запись — плоская строка во всю колонку: шапка с аватаром, под ней текст
+   и снимок от края до края, между записями линия.
    ═══════════════════════════════════════════════════════════════════════ */
 
-/* ─ Хребет времени: одна непрерывная линия слева от ленты ─────────────
-   Наследие первой версии. FE-03 снимает его с ленты и ставит карточки
-   с липкими разделителями дат; токены --avatar / --avatar-gap при этом
-   остаются — на них держится колонка аватаров. */
+/* ─ Лента ─────────────────────────────────────────────────────────────── */
 .rail { position: relative; }
-
-.rail::before {
-  content: "";
-  position: absolute;
-  left: calc(var(--avatar) / 2 - 0.5px);
-  top: var(--s-2);
-  bottom: 0;
-  width: 1px;
-  background: linear-gradient(
-    to bottom,
-    var(--line-strong) 0,
-    var(--line-strong) calc(100% - 5rem),
-    transparent 100%
-  );
-}
 
 .rail-row {
   position: relative;
   display: grid;
   grid-template-columns: var(--avatar) minmax(0, 1fr);
-  gap: var(--avatar-gap);
-  padding-bottom: var(--s-6);
+  column-gap: var(--avatar-gap);
+  padding-block: var(--s-5) var(--s-4);
+  border-bottom: 1px solid var(--line);
 }
+.rail > .rail-row:first-child { padding-top: 0; }
 
-/* Одна запись — не отрезок времени, линия здесь лишняя. */
-.rail.single::before { display: none; }
-.rail.single .rail-row { padding-bottom: 0; }
+/* Обёртка записи прозрачна для сетки: шапка стоит рядом с аватаром, а всё
+   остальное занимает обе колонки. */
+article.rail-row > div { display: contents; }
+article.rail-row > div > * { grid-column: 1 / -1; min-width: 0; }
+article.rail-row > div > .post-head { grid-column: 2; }
+
+/* Одна запись на своей странице: ниже делить не с чем. */
+.rail.single .rail-row { padding-block: 0; border-bottom: 0; }
 
 /* Класс свой, не .composer: тот — поле ввода мессенджера, и правила
    мессенджера, загруженные позже, складывали бы этот блок в строку. */
@@ -52,20 +41,21 @@
 .post-composer textarea {
   width: 100%;
   border: 0;
-  border-bottom: 1px solid var(--line-strong);
   background: transparent;
   color: var(--ink);
   font-family: var(--read);
   font-size: var(--t-read);
-  line-height: 1.6;
-  padding: 0.375rem 0 var(--s-3);
+  line-height: 1.5;
+  padding: 0.5625rem 0 var(--s-2);
   resize: none;
   min-height: 3.25rem;
   field-sizing: content;
 }
 
 .post-composer textarea::placeholder { color: var(--ink-3); }
-.post-composer textarea:focus { outline: none; border-bottom-color: var(--accent); }
+/* Фокус виден курсором и рамкой всего блока, а не чертой под текстом. */
+.post-composer textarea:focus { outline: none; box-shadow: none; }
+.post-composer:has(textarea:focus-visible) { border-bottom-color: var(--accent); }
 
 .composer-foot {
   display: flex;
@@ -118,25 +108,26 @@
 .post-head {
   display: flex;
   align-items: baseline;
-  gap: var(--s-2);
+  align-content: center;
+  gap: 0 var(--s-2);
   flex-wrap: wrap;
-  margin-bottom: var(--s-1);
+  min-height: var(--avatar);
+  margin-bottom: var(--s-3);
 }
 
-.post-name { font-weight: 600; text-decoration: none; color: var(--ink); }
+/* Имя — своей строкой, логин и время под ним. */
+.post-name { flex-basis: 100%; line-height: 1.3; font-weight: 700; text-decoration: none; color: var(--ink); }
 .post-name:hover { text-decoration: underline; text-underline-offset: 2px; }
 
 .post-handle,
 .post-time { font-size: var(--t-meta); color: var(--ink-3); }
 
 .post-time {
-  margin-left: auto;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
 
-/* Тело записи — Literata. Это то, ради чего ленту читают дольше,
-   чем ленту соцсети; размер и интерлиньяж не занижать. */
+/* Тело записи: размер и интерлиньяж не занижать. */
 .post-body {
   font-family: var(--read);
   font-size: var(--t-read);
@@ -147,13 +138,11 @@
 }
 
 /* ─ Медиа в записи ────────────────────────────────────────────────────
-   contain, не cover: в дневнике кадр важнее ровной сетки. Ограничение по
-   высоте нужно, чтобы вертикальное фото не растягивало ленту на два экрана
-   (FE-03 доводит max-height до 32rem по брифу). */
+   Снимок — главное на экране: без рамки и скруглений, на телефоне от края
+   до края. contain, не cover: кадр виден целиком. Ограничение по высоте
+   нужно, чтобы вертикальное фото не растягивало ленту на два экрана. */
 .post-media {
-  margin: var(--s-3) 0 0;
-  border: 1px solid var(--line);
-  border-radius: var(--r-sm);
+  margin: var(--s-3) calc(var(--bleed) * -1) 0;
   overflow: hidden;
   background: var(--surface-2);
 }
@@ -162,14 +151,16 @@
 .post-media video {
   display: block;
   width: 100%;
-  max-height: 28rem;
+  max-height: 36rem;
   object-fit: contain;
   background: var(--surface-2);
 }
 
 .post-media.audio {
+  margin-inline: 0;
   padding: var(--s-3);
-  background: none;
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
 }
 
 .post-media.audio figcaption {
@@ -187,8 +178,11 @@
   align-items: center;
   flex-wrap: wrap;
   gap: var(--s-2) 1.25rem;
-  margin-top: 0.625rem;
+  margin-top: var(--s-3);
 }
+
+/* Значки под записью крупнее подписей: в них и попадают пальцем. */
+.post-actions .act svg { width: 1.375rem; height: 1.375rem; }
 
 .act {
   display: inline-flex;
@@ -209,10 +203,10 @@
 .act:disabled { cursor: default; opacity: 0.45; }
 .act.open { color: var(--ink); }
 
-/* Отметка держит акцентный цвет и под курсором — иначе одно и то же
+/* Отметка держит свой цвет и под курсором — иначе одно и то же
    состояние выглядит по-разному. Приглушать нельзя: контраст уйдёт ниже AA. */
 .act.liked,
-.act.liked:hover:not(:disabled),
+.act.liked:hover:not(:disabled) { color: var(--heart); }
 .act.saved,
 .act.saved:hover:not(:disabled) { color: var(--accent); }
 
@@ -246,35 +240,29 @@
 .feed-tabs {
   display: flex;
   gap: var(--s-5);
-  margin-bottom: 1.75rem;
-  border-bottom: 1px solid var(--line-strong);
+  margin-bottom: var(--s-4);
 }
 
+/* Вкладки — крупными словами: выбранная чёрная, остальные серые. */
 .feed-tab {
   border: 0;
   background: none;
   font: inherit;
-  font-weight: 600;
-  font-size: 0.875rem;
-  color: var(--ink-2);
-  padding: 0 0 var(--s-3);
-  margin-bottom: -1px;
-  border-bottom: 2px solid transparent;
+  font-weight: 700;
+  font-size: 1.25rem;
+  letter-spacing: var(--tr-h1);
+  color: var(--ink-3);
+  padding: var(--s-1) 0;
   cursor: pointer;
   transition: color var(--dur-1) var(--ease);
 }
 
 .feed-tab:hover { color: var(--ink); }
 
-.feed-tab[aria-selected="true"] {
-  color: var(--ink);
-  border-bottom-color: var(--accent);
-}
+.feed-tab[aria-selected="true"] { color: var(--ink); }
 
 /* ─ Ветка комментариев ────────────────────────────────────────────────
-   Своя вертикальная линия — вложенное эхо хребта ленты. В отличие от
-   хребта она остаётся и после редизайна: здесь линия означает вложенность,
-   а не время. */
+   Своя вертикальная линия — она означает вложенность, а не время. */
 .thread {
   margin-top: var(--s-4);
   padding-left: var(--s-4);
@@ -351,12 +339,6 @@
 
 .comment-actions { display: flex; flex-wrap: wrap; gap: var(--s-4); }
 
-/* ─ Телефон ───────────────────────────────────────────────────────────── */
-@media (max-width: 46rem) {
-  /* Время уходит под имя, а не выдавливает его из строки. */
-  .post-time { margin-left: 0; }
-}
-
 /* ─ Ветки комментариев ─────────────────────────────────────────────────
    Ответы — под корнем, с отступом и тонкой линией, как вложенный разговор;
    у ответа на ответ — «в ответ: Нина» над текстом. */
@@ -408,11 +390,8 @@
 .post-gallery {
   display: grid;
   gap: 2px;
-  margin: var(--s-3) 0 0;
-  border-radius: var(--r-sm);
+  margin: var(--s-3) calc(var(--bleed) * -1) 0;
   overflow: hidden;
-  border: 1px solid var(--line);
-  background: var(--line);
 }
 .post-gallery.n2 { grid-template-columns: 1fr 1fr; aspect-ratio: 2 / 1; }
 .post-gallery.n3 { grid-template-columns: 2fr 1fr; grid-template-rows: 1fr 1fr; aspect-ratio: 3 / 2; }
@@ -495,14 +474,14 @@
 
 /* ─ Репосты и цитаты ───────────────────────────────────────────────────
    Репост — оригинал с тихой строкой «Репост: имя» сверху, во всю ширину
-   строки ленты. Цитата — рамка с началом чужой записи под своим текстом. */
+   строки ленты. Цитата — серая плашка с чужой записью: снимок сверху, под ним
+   имя и начало текста. */
 .post-reposted {
   grid-column: 1 / -1;
   display: flex;
   align-items: center;
   gap: 0.375rem;
-  margin: 0 0 calc(var(--s-2) * -1);
-  padding-left: max(0px, calc(var(--avatar) - 1.25rem));
+  margin: 0 0 var(--s-3);
   font-size: var(--t-meta);
   color: var(--ink-3);
 }
@@ -510,20 +489,21 @@
 .post-reposted a:hover { color: var(--ink); text-decoration: underline; }
 
 .act.reposted,
-.act.reposted:hover:not(:disabled) { color: var(--accent); }
+.act.reposted:hover:not(:disabled) { color: var(--ink); }
+.act.reposted svg { stroke-width: 2.4; }
 
 .post-quote {
   display: grid;
   gap: 0.25rem;
-  margin-top: var(--s-3);
-  padding: var(--s-3);
-  border: 1px solid var(--line-strong);
-  border-radius: var(--r-sm);
+  margin: var(--s-3) calc(var(--bleed) * -1) 0;
+  padding: var(--s-3) max(var(--s-3), var(--bleed));
+  overflow: hidden;
+  background: var(--surface-2);
   color: var(--ink);
   text-decoration: none;
-  transition: border-color var(--dur-1) var(--ease);
+  transition: background var(--dur-1) var(--ease);
 }
-a.post-quote:hover { border-color: var(--ink-3); }
+a.post-quote:hover { background: var(--surface-3); }
 a.post-quote:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
 .post-quote.gone { color: var(--ink-3); font-size: var(--t-meta); font-style: italic; }
 .post-quote-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 0.5rem; font-size: var(--t-meta); }
@@ -536,12 +516,23 @@ a.post-quote:focus-visible { outline: 3px solid var(--accent); outline-offset: 2
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.post-quote-media { position: relative; display: block; max-width: 16rem; aspect-ratio: 4 / 3; border-radius: var(--r-xs); overflow: hidden; background: var(--surface-2); }
+.post-quote-media {
+  position: relative;
+  display: block;
+  order: -1;
+  aspect-ratio: 5 / 4;
+  margin: calc(var(--s-3) * -1) calc(max(var(--s-3), var(--bleed)) * -1) var(--s-2);
+  overflow: hidden;
+  background: var(--surface-3);
+}
 .post-quote-media img,
 .post-quote-media video { display: block; width: 100%; height: 100%; object-fit: cover; }
 .post-quote-more { position: absolute; right: 0.375rem; bottom: 0.375rem; padding: 0 0.375rem; border-radius: var(--r-xs); background: var(--overlay-ink); color: #fff; font-size: var(--t-meta); }
 .post-quote-note { font-size: var(--t-meta); color: var(--ink-3); }
 
+/* В окне краёв экрана нет, а снимок только напоминает, что цитируют. */
+.quote-sheet { --bleed: 0px; }
+.quote-sheet .post-quote-media { aspect-ratio: 2 / 1; }
 .quote-sheet textarea { width: 100%; resize: vertical; }
 .quote-sheet .post-quote { margin-bottom: var(--s-3); }
 .quote-mark { display: inline-grid; place-items: center; width: 18px; font-weight: 600; letter-spacing: -0.1em; }
@@ -550,7 +541,7 @@ a.post-quote:focus-visible { outline: 3px solid var(--accent); outline-offset: 2
 /* ─ Хэштеги ────────────────────────────────────────────────────────────
    Тег в тексте — цветом ссылки без подчёркивания, как упоминание; облако
    популярных — строкой «таблеток» с числом записей за неделю. */
-.tag-link { color: var(--accent); text-decoration: none; overflow-wrap: anywhere; }
+.tag-link { color: var(--link); text-decoration: none; overflow-wrap: anywhere; }
 .tag-link:hover { text-decoration: underline; text-underline-offset: 2px; }
 .tag-title { overflow-wrap: anywhere; }
 
@@ -576,8 +567,7 @@ a.post-quote:focus-visible { outline: 3px solid var(--accent); outline-offset: 2
 .post-pinned svg { color: var(--accent); }
 
 /* ─ Кого почитать ──────────────────────────────────────────────────────
-   В ленте — строка на «хребте»: вместо аватара кружок со значком людей,
-   как узел на линии времени. В поиске — простой блок под популярными тегами. */
+   В ленте — строка между записями: вместо аватара кружок со значком людей. В поиске — простой блок под популярными тегами. */
 .suggest-mark {
   display: grid;
   place-items: center;
@@ -596,10 +586,8 @@ a.post-quote:focus-visible { outline: 3px solid var(--accent); outline-offset: 2
 
 /* В правой колонке кнопка уходит под имя: рядом им тесно. */
 .suggest-aside .suggest-title {
-  font-size: var(--t-micro);
-  letter-spacing: var(--tr-micro);
-  text-transform: uppercase;
-  color: var(--ink-3);
+  font-size: var(--t-body);
+  font-weight: 700;
 }
 .suggest-aside .follow-people li { flex-wrap: wrap; row-gap: 0.375rem; }
 .suggest-aside .follow-person { flex-basis: 100%; }
@@ -646,15 +634,15 @@ a.post-quote:focus-visible { outline: 3px solid var(--accent); outline-offset: 2
 /* ─ Ветки ──────────────────────────────────────────────────────────────
    «Ветка: 2 из 3» в шапке — ссылка на всю цепочку. На странице записи
    ветка идёт подряд; открытая запись отмечена полосой цвета акцента. */
-.post-thread { font-size: var(--t-meta); color: var(--accent); text-decoration: none; white-space: nowrap; }
+.post-thread { font-size: var(--t-meta); color: var(--link); text-decoration: none; white-space: nowrap; }
 .post-thread:hover { text-decoration: underline; text-underline-offset: 2px; }
 .thread-item { position: relative; }
 .thread-item.current::after {
   content: '';
   position: absolute;
   left: -0.75rem;
-  top: 0;
-  bottom: var(--s-6);
+  top: var(--s-5);
+  bottom: var(--s-4);
   width: 3px;
   border-radius: 2px;
   background: var(--accent);

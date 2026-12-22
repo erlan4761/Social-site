@@ -6,9 +6,7 @@ import { captureInstallPrompt, registerServiceWorker } from './pwa';
 import { bootDemo } from './demo/mockApi';
 import { watchErrors } from './errorReport';
 // Шрифты — свои, а не с Google: чужой сервер не узнаёт, кто открыл страницу.
-import '@fontsource-variable/golos-text/wght.css';
-import '@fontsource-variable/literata/opsz.css';
-import '@fontsource-variable/literata/opsz-italic.css';
+import '@fontsource-variable/wix-madefor-display/wght.css';
 import './styles.css';
 
 // Inline-скрипт в index.html уже поставил data-theme до первой отрисовки;

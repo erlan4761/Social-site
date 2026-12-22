@@ -307,10 +307,10 @@ function PostCard({ post, fresh, canDelete, openThread = false, highlight, onDel
           <Link className="post-name" to={profile}>
             {author.displayName}
           </Link>
-          <span className="post-handle">@{author.username}</span>
           <time className="post-time" dateTime={post.createdAt} title={fullDate(post.createdAt)}>
             {timeAgo(post.createdAt)}
           </time>
+          <span className="post-handle">@{author.username}</span>
           {post.editedAt && (
             <span className="post-edited" title={`Изменено ${fullDate(post.editedAt)}`}>
               изменено
