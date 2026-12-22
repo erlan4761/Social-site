@@ -170,7 +170,7 @@
   color: var(--ink);
 }
 
-.demo-banner a { color: var(--accent); font-weight: 600; }
+.demo-banner a { color: var(--link); font-weight: 600; }
 
 /* ─ Телефон ───────────────────────────────────────────────────────────── */
 @media (max-width: 46rem) {

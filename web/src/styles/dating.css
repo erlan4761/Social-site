@@ -5,18 +5,18 @@
 /* Четыре вкладки на узком телефоне не помещаются в ряд — листаются. */
 .dating-tabs { overflow-x: auto; scrollbar-width: none; }
 .dating-tabs::-webkit-scrollbar { display: none; }
-.dating-tabs .feed-tab { flex: none; margin-bottom: 0; text-decoration: none; }
-.dating-tabs .feed-tab[aria-current='page'] { color: var(--ink); border-bottom-color: var(--accent); }
+.dating-tabs .feed-tab { flex: none; font-size: var(--t-read); letter-spacing: -0.01em; text-decoration: none; }
+.dating-tabs .feed-tab[aria-current='page'] { color: var(--ink); }
 
 /* ─ Анкета ────────────────────────────────────────────────────────────── */
 .dating-deck { max-width: 26rem; margin-inline: auto; }
 .dating-top { position: relative; touch-action: pan-y; transition: transform var(--dur-2) var(--ease); }
 .dating-top.dragging { transition: none; user-select: none; }
 
-.dating-card { overflow: hidden; border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--surface); }
+.dating-card { overflow: hidden; margin-inline: calc(var(--bleed) * -1); background: var(--canvas); }
 
-.dating-photo { position: relative; aspect-ratio: 4 / 5; max-height: 62vh; width: 100%; background: var(--surface-3); }
-.dating-photo img { display: block; width: 100%; height: 100%; object-fit: cover; -webkit-user-drag: none; }
+.dating-photo { position: relative; aspect-ratio: 4 / 5; max-height: 54vh; width: 100%; background: var(--surface-3); }
+.dating-photo img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: 50% 30%; -webkit-user-drag: none; }
 
 .dating-dots { position: absolute; inset: 0.5rem 0.75rem auto; display: flex; gap: 0.25rem; pointer-events: none; }
 .dating-dots span { flex: 1; height: 3px; border-radius: 2px; background: rgb(255 255 255 / 0.45); box-shadow: 0 0 2px rgb(0 0 0 / 0.3); }
@@ -26,7 +26,7 @@
 .dating-turn.prev { left: 0; }
 .dating-turn.next { right: 0; }
 .dating-turn:disabled { cursor: default; }
-.dating-turn:focus-visible { outline: 3px solid #fff; outline-offset: -6px; border-radius: var(--r-lg); }
+.dating-turn:focus-visible { outline: 3px solid #fff; outline-offset: -6px; }
 
 .dating-name {
   position: absolute;
@@ -52,7 +52,7 @@
   cursor: pointer;
 }
 
-.dating-words { padding: var(--s-4); }
+.dating-words { padding: var(--s-4) max(var(--s-1), var(--bleed)); }
 .dating-goal { display: flex; align-items: center; gap: var(--s-2); margin: 0; font-size: var(--t-body); font-weight: 600; color: var(--accent); }
 .dating-about { margin: var(--s-3) 0 0; font-family: var(--read); font-size: var(--t-read); line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
 
@@ -70,19 +70,22 @@
   font-weight: 700;
   pointer-events: none;
 }
-.dating-stamp.yes { left: 1rem; background: #0b6e5b; }
+.dating-stamp.yes { left: 1rem; background: var(--heart); color: var(--on-heart); }
 .dating-stamp.no { right: 1rem; background: rgb(0 0 0 / 0.7); }
 
 /* Кнопки держатся у нижнего края: анкета бывает длиннее экрана. */
 .dating-buttons {
   position: sticky;
-  bottom: var(--s-3);
+  bottom: 0;
   z-index: 2;
   display: flex;
   align-items: center;
   justify-content: center;
   gap: var(--s-4);
-  margin-top: var(--s-4);
+  /* Текст анкеты уходит под кнопки в фон, а не просвечивает между ними. */
+  margin: 0 calc(var(--bleed) * -1);
+  padding-block: var(--s-6) var(--s-3);
+  background: linear-gradient(transparent, var(--canvas) 45%);
   pointer-events: none;
 }
 .dating-btn {
@@ -99,7 +102,8 @@
   pointer-events: auto;
 }
 .dating-btn.small { width: 2.75rem; height: 2.75rem; color: var(--ink-2); }
-.dating-btn.like { border-color: transparent; background: var(--accent); color: var(--accent-contrast); }
+.dating-btn.like { border-color: transparent; background: var(--heart); color: var(--on-heart); }
+.dating-btn.like:hover:not(:disabled) { background: var(--heart-press); }
 .dating-btn:disabled { color: var(--ink-3); cursor: default; box-shadow: none; }
 .dating-btn.small:disabled { visibility: hidden; }
 /* Справа — пустое место под «вернуть»: главные кнопки стоят ровно по центру. */
@@ -206,5 +210,7 @@ button.dating-main { cursor: pointer; }
   .dating-tabs .feed-tab { font-size: var(--t-meta); }
   /* Имя под фото и кнопки — на одном экране, и кнопки его не закрывают. */
   .dating-photo { min-height: 16rem; max-height: calc(100dvh - 26rem); }
-  .dating-buttons { bottom: calc(var(--tabbar-h) + var(--s-3) + env(safe-area-inset-bottom, 0px)); }
+  .dating-buttons { bottom: calc(var(--tabbar-h) + env(safe-area-inset-bottom, 0px)); }
+  /* На первом экране вместе со снимком видно и начало рассказа о себе. */
+  .dating-photo { max-height: 40vh; }
 }

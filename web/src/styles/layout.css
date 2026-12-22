@@ -28,7 +28,7 @@
 /* ─ Логотип ───────────────────────────────────────────────────────────── */
 .wordmark {
   font-family: var(--ui);
-  font-weight: 900;
+  font-weight: 800;
   letter-spacing: -0.045em;
   line-height: 0.9;
   color: var(--ink);
@@ -61,10 +61,10 @@
 }
 
 .page-title {
-  font-size: var(--t-h2);
-  line-height: var(--lh-h2);
-  letter-spacing: var(--tr-h2);
-  font-weight: 700;
+  font-size: var(--t-h1);
+  line-height: var(--lh-h1);
+  letter-spacing: var(--tr-h1);
+  font-weight: 800;
   color: var(--ink);
   margin: 0 0 var(--s-5);
 }
@@ -105,7 +105,7 @@
    начинается под ней и ровно на её высоту короче. */
 .sidebar.narrow {
   top: var(--topbar-h);
-  height: calc(100dvh - var(--topbar-h));
+  height: calc(100dvh - var(--topbar-h) - var(--banner-h, 0px));
   align-items: center;
   padding: var(--s-4) 0;
 }
@@ -169,7 +169,7 @@
   width: 0.5rem;
   height: 0.5rem;
   border-radius: 50%;
-  background: var(--accent);
+  background: var(--heart);
   box-shadow: 0 0 0 2px var(--canvas);
 }
 
@@ -311,11 +311,9 @@
 
 .usermenu-cap {
   margin: var(--s-1) 0 var(--s-2);
-  font-size: var(--t-micro);
-  font-weight: 600;
-  letter-spacing: var(--tr-micro);
-  text-transform: uppercase;
-  color: var(--ink-3);
+  font-size: var(--t-body);
+  font-weight: 700;
+  color: var(--ink);
 }
 
 /* ─ Переключатель темы ────────────────────────────────────────────────
@@ -379,18 +377,17 @@
   gap: var(--s-3);
   min-height: var(--topbar-h);
   padding: var(--s-2) var(--s-5);
-  background: var(--surface);
-  border-bottom: 1px solid var(--line);
+  background: var(--canvas);
 }
 
 @supports (backdrop-filter: blur(12px)) {
   .topbar {
-    background: color-mix(in oklab, var(--surface) 82%, transparent);
+    background: color-mix(in oklab, var(--canvas) 88%, transparent);
     backdrop-filter: blur(12px) saturate(1.4);
   }
 }
 
-.topbar .wordmark { font-size: 1.375rem; }
+.topbar .wordmark { font-size: 1.75rem; }
 
 .topbar-search {
   flex: 1 1 12rem;
@@ -426,11 +423,9 @@
 
 .aside-title {
   margin: 0 0 var(--s-2);
-  font-size: var(--t-micro);
-  font-weight: 600;
-  letter-spacing: var(--tr-micro);
-  text-transform: uppercase;
-  color: var(--ink-3);
+  font-size: var(--t-body);
+  font-weight: 700;
+  color: var(--ink);
 }
 
 .me-head {
@@ -506,13 +501,13 @@
   grid-auto-columns: 1fr;
   height: calc(var(--tabbar-h) + env(safe-area-inset-bottom, 0px));
   padding-bottom: env(safe-area-inset-bottom, 0px);
-  background: var(--surface);
+  background: var(--canvas);
   border-top: 1px solid var(--line);
 }
 
 @supports (backdrop-filter: blur(12px)) {
   .tabbar {
-    background: color-mix(in oklab, var(--surface) 88%, transparent);
+    background: color-mix(in oklab, var(--canvas) 92%, transparent);
     backdrop-filter: blur(12px) saturate(1.4);
   }
 }
@@ -524,29 +519,18 @@
   align-content: center;
   gap: 0.125rem;
   padding: 0.25rem;
-  color: var(--ink-2);
+  color: var(--ink-3);
   text-decoration: none;
   transition: color var(--dur-1) var(--ease);
 }
 
-.tab-label {
-  font-size: 0.6875rem;
-  line-height: var(--lh-micro);
-  letter-spacing: var(--tr-micro);
-}
+/* Только крупные значки. Имя раздела остаётся в aria-label ссылки. */
+.tab-label { display: none; }
+.tab .nav-ico .ico { width: 1.6875rem; height: 1.6875rem; }
 
-.tab[aria-current='page'] { color: var(--accent); font-weight: 600; }
-
-/* Засечка активного раздела: тонкая, у самого верха полосы. */
-.tab[aria-current='page']::before {
-  content: '';
-  position: absolute;
-  top: 0;
-  width: 1.75rem;
-  height: 2px;
-  border-radius: 0 0 var(--r-full) var(--r-full);
-  background: var(--accent);
-}
+/* Открытый раздел — чёрным и жирнее, без засечек и подложек. */
+.tab[aria-current='page'] { color: var(--ink); }
+.tab[aria-current='page'] .ico { stroke-width: 2.4; }
 
 /* Число поверх иконки: бейдж из controls.css, только посаженный на угол. */
 .tab-badge {
@@ -576,7 +560,8 @@
     /* Шапка шире колонок: тянем её на всю ширину окна, а содержимое
        оставляем в тех же полях, что и у сетки. */
     margin-inline: calc(var(--s-5) * -1);
-    padding-inline: var(--s-5);
+    height: var(--topbar-h);
+    padding: 0 var(--s-5);
   }
 
   .main { padding-top: var(--s-6); }

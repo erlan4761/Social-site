@@ -1,10 +1,10 @@
 // Иконки приложения: `node scripts/make-icons.mjs` из web/. Рисует без
 // зависимостей — геометрия с субпиксельным сглаживанием и PNG через zlib.
-// Знак Duet: два сцепленных белых кольца на зелёном — два голоса, одна пара.
+// Знак Duet: два сцепленных белых кольца на чёрном — два голоса, одна пара.
 import { writeFileSync } from 'node:fs';
 import { crc32, deflateSync } from 'node:zlib';
 
-const GREEN = [11, 110, 91];
+const BLACK = [0, 0, 0];
 const WHITE = [255, 255, 255];
 const SS = 4; // субпикселей на сторону
 
@@ -26,14 +26,14 @@ function shapes({ inset = 1, background = 'rounded' }) {
   const left = (x, y, w) => ring(x, y, c(0.4), c(0.5), r, w);
   const right = (x, y, w) => ring(x, y, c(0.6), c(0.5), r, w);
   // Кольца сцеплены, а не наложены: в верхнем пересечении сверху правое, в
-  // нижнем — левое. Каждое «верхнее» рисуется с зелёным зазором вокруг себя.
+  // нижнем — левое. Каждое «верхнее» рисуется с чёрным зазором вокруг себя.
   return [
     // Фон: скруглённый квадрат или, для маскируемой, весь холст.
-    { color: GREEN, alpha: 1, hit: (x, y) => (background === 'full' ? true : roundRect(x, y, 0, 0, 1, 1, 0.22)) },
+    { color: BLACK, alpha: 1, hit: (x, y) => (background === 'full' ? true : roundRect(x, y, 0, 0, 1, 1, 0.22)) },
     { color: WHITE, alpha: 1, hit: (x, y) => left(x, y, half) },
-    { color: GREEN, alpha: 1, hit: (x, y) => y < 0.5 && right(x, y, gap) },
+    { color: BLACK, alpha: 1, hit: (x, y) => y < 0.5 && right(x, y, gap) },
     { color: WHITE, alpha: 1, hit: (x, y) => right(x, y, half) },
-    { color: GREEN, alpha: 1, hit: (x, y) => y >= 0.5 && left(x, y, gap) },
+    { color: BLACK, alpha: 1, hit: (x, y) => y >= 0.5 && left(x, y, gap) },
     { color: WHITE, alpha: 1, hit: (x, y) => y >= 0.5 && left(x, y, half) },
   ];
 }
@@ -92,7 +92,7 @@ function png(size, rgba) {
 
 /**
  * Значок для строки состояния Android: только белые кольца на прозрачном.
- * Слои те же, что у иконки, без фона: белый закрашивает, зелёный зазор стирает.
+ * Слои те же, что у иконки, без фона: белый закрашивает, чёрный зазор стирает.
  */
 function badge(size) {
   const px = Buffer.alloc(size * size * 4);

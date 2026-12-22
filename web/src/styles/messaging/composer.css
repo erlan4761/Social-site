@@ -26,7 +26,8 @@
 .note-ring { position: absolute; inset: 0; width: 100%; height: 100%; transform: rotate(-90deg); pointer-events: none; }
 .note-ring circle { fill: none; stroke-width: 3; }
 .note-ring-track { stroke: rgb(255 255 255 / 0.18); }
-.note-ring-bar { stroke: var(--accent); stroke-linecap: round; transition: stroke-dashoffset 0.12s linear; }
+/* Кольцо идёт поверх видео, поэтому белое в обеих темах. */
+.note-ring-bar { stroke: var(--on-tint); stroke-linecap: round; transition: stroke-dashoffset 0.12s linear; }
 
 /* Предпросмотр записи — над полем ввода, зеркально, как в зеркале. */
 .note-preview {
@@ -165,14 +166,14 @@
 /* ─ Упоминания ───────────────────────────────────────────────────────
    @логин в тексте — ссылка на профиль цветом акцента; своё имя — плашкой,
    чтобы упоминание себя находилось глазом в длинной ленте. */
-.mention { color: var(--accent); font-weight: 600; text-decoration: none; }
+.mention { color: var(--link); font-weight: 600; text-decoration: none; }
 .mention:hover { text-decoration: underline; text-underline-offset: 2px; }
 .mention.me {
   /* Отрицательные поля — чтобы плашка не раздвигала строку: «@имя,» без зазора. */
   margin: 0 -0.125rem;
   padding: 0 0.125rem;
   border-radius: var(--r-xs);
-  background: color-mix(in oklab, var(--accent) 16%, transparent);
+  background: color-mix(in oklab, var(--accent) 9%, transparent);
 }
 
 /* Подсказка «кого упомянуть» — над полем ввода, в потоке, как полоса ответа. */

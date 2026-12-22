@@ -25,7 +25,7 @@
 
 .messenger {
   container: messenger / inline-size;
-  background: var(--surface);
+  background: var(--canvas);
 }
 
 .messenger-grid {
@@ -37,7 +37,9 @@
 @media (min-width: 46.001rem) {
   /* Мессенджер занимает и колонку ленты, и правую зону — правой зоны на
      этом экране нет (см. Shell.tsx). */
-  .shell.messenger-mode .main { grid-column: 2 / -1; }
+  .shell.messenger-mode .main { grid-column: 2 / -1; padding-block: 0; }
+  /* Высота ниже посчитана вплотную к шапке, иначе поле ввода уходит за край. */
+  .shell.messenger-mode { row-gap: 0; }
 
   /* --banner-h — плашка витрины над сайтом (DemoBanner.tsx); вне витрины
      её нет и поправка нулевая. */
@@ -250,7 +252,7 @@
   width: 0.75rem;
   height: 0.75rem;
   border-radius: 50%;
-  background: var(--accent);
+  background: var(--online);
   box-shadow: 0 0 0 2px var(--surface);
 }
 
