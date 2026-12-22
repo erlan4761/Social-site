@@ -1,3 +1,4 @@
+import { registerBlob } from '../blobs';
 import { type Attachment, type AttachmentInput, type ConversationHit, type ForwardedFrom, type ForwardRef, type Message, type Quote, type Reaction } from '../../api';
 import { STICKER_PACKS } from '../../stickers';
 import { type DbUser, type DbExtras, type DbMessage, type DbReaction, NO_EXTRAS, db, typingUntil, id, fail } from '../store';
@@ -88,7 +89,7 @@ export function attachmentFrom(input: AttachmentInput): Attachment {
     fail(400, 'Длительность голосового — от 1 до 300 секунд');
   }
   return {
-    url: URL.createObjectURL(input.file),
+    url: registerBlob(input.file),
     kind,
     mime: type || 'application/octet-stream',
     name: input.voice || input.videoNote ? null : input.name ?? null,

@@ -681,14 +681,15 @@ describe('витрина: репосты и цитаты', () => {
 
 describe('витрина: хэштеги', () => {
   it('лента тега, шапка и популярные — как на сервере', async () => {
+    // Одна запись с #плёнка уже есть в засеве — у Нины.
     await api.createPost('Проявил #Плёнка и #ночь');
     await api.createPost('Ещё про #пленка');
-    expect((await api.posts({ tag: '#ПЛЕНКА' })).posts).toHaveLength(2);
+    expect((await api.posts({ tag: '#ПЛЕНКА' })).posts).toHaveLength(3);
     expect((await api.posts({ tag: 'ночь' })).posts).toHaveLength(1);
     await expect(api.posts({ tag: '1' })).rejects.toMatchObject({ status: 400 });
-    expect(await api.tagInfo('пленка')).toEqual({ tag: 'пленка', label: 'плёнка', count: 2, followedByMe: false });
+    expect(await api.tagInfo('пленка')).toEqual({ tag: 'пленка', label: 'плёнка', count: 3, followedByMe: false });
     const { tags } = await api.trendingTags();
-    expect(tags[0]).toMatchObject({ tag: 'пленка', count: 2 });
+    expect(tags[0]).toMatchObject({ tag: 'пленка', count: 3 });
   });
 });
 

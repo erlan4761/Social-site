@@ -192,7 +192,7 @@ export type DbSession = { id: number; userId: number; createdAt: string; userAge
 
 /**
  * Всё состояние витрины — одним объектом: модули читают и переписывают поля
- * `db.x`, а не собственные копии. Перезагрузка вкладки возвращает засев.
+ * `db.x`, а не собственные копии. Между загрузками страницы его хранит persist.ts.
  */
 export const db = {
   users: [] as DbUser[],

@@ -1,3 +1,4 @@
+import { registerBlob } from '../blobs';
 import { type ArchiveMonth, type Page, type TagStat } from '../../api';
 import { tagFromParam, tagsIn } from '../../hashtags';
 import { type DbPost, type DbComment, db, id, tick, fail } from '../store';
@@ -227,9 +228,8 @@ export const postsApi = {
     if (files.length > 10) fail(400, 'Слишком много файлов — в записи не больше десяти');
     if (files.length > 1 && files.some((f) => f.type.startsWith('audio/'))) fail(400, 'В галерее — только фото и видео');
 
-    // objectURL живёт, пока открыта вкладка — ровно столько же, сколько демо.
     const gallery = files.map((f) => ({
-      url: URL.createObjectURL(f),
+      url: registerBlob(f),
       type: (f.type.startsWith('video/') ? 'video' : f.type.startsWith('audio/') ? 'audio' : 'image') as 'image' | 'video' | 'audio',
       mime: f.type,
       name: f.name,

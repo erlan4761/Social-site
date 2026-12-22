@@ -1,3 +1,4 @@
+import { registerBlob } from '../blobs';
 import { type BlockedUser, type ReportReason, type ReportTargetType } from '../../api';
 import { type DbUser, db, tick, fail } from '../store';
 import { byId, byName, requireMe, author, blockedPair, hidden, canSeeAuthor } from '../model/people';
@@ -72,7 +73,7 @@ export const peopleApi = {
 
   setAvatar: (file: File) => {
     const u = requireMe()!;
-    u.avatarUrl = URL.createObjectURL(file);
+    u.avatarUrl = registerBlob(file);
     return tick({ user: publicUser(u) });
   },
 
@@ -85,7 +86,7 @@ export const peopleApi = {
   setCover: (file: File) => {
     const u = requireMe()!;
     if (!file.type.startsWith('image/')) fail(400, 'Обложка — только изображение');
-    u.coverUrl = URL.createObjectURL(file);
+    u.coverUrl = registerBlob(file);
     return tick({ user: publicUser(u) });
   },
 
