@@ -137,6 +137,24 @@ describe('витрина: вход по номеру', () => {
     expect(res.status === 'signed-in' && res.user.username).toBe('demo');
   });
 
+  it('по почте: код → регистрация → вход; билет от почты номером не станет', async () => {
+    await api.logout();
+    const sent = await api.emailStart(' Aida@Example.test ');
+    expect(sent.email).toBe('aida@example.test');
+    const verdict = await api.emailVerify(sent.email, sent.demoCode);
+    expect(verdict.status).toBe('signup');
+    const ticket = 'ticket' in verdict ? verdict.ticket : '';
+    await expect(api.phoneSignup(ticket, 'aida_k', 'Аида')).rejects.toMatchObject({ status: 400 });
+    expect((await api.emailSignup(ticket, 'aida_k', 'Аида')).user.username).toBe('aida_k');
+    expect(await api.account()).toMatchObject({ email: 'aida@example.test', phone: null, passwordLogin: false });
+    // Без пароля удаление подтверждается кодом из письма.
+    const del = await api.deleteCode();
+    expect(del.via).toBe('email');
+    await api.deleteAccount({ code: del.demoCode });
+    expect((await api.me()).user).toBeNull();
+    await expect(api.emailStart('мусор')).rejects.toMatchObject({ status: 400 });
+  });
+
   it('вход — событие «вход в аккаунт», регистрация — без него', async () => {
     await api.logout();
     await loginAs('demo');

@@ -1,12 +1,14 @@
 import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 import { db, nowIso } from './db.js';
-import { PUBLIC_URL } from './email.js';
+import { PUBLIC_URL, mailConfigured, sendMail } from './email.js';
 import { SmsError, sendSms, smsConfigured } from './sms.js';
 import { HttpError, bad } from './validate.js';
 
 /**
- * Номер телефона и коды из SMS — для входа и регистрации «как в Телеграме»,
- * привязки номера к старому аккаунту и подтверждения удаления.
+ * Коды подтверждения — в SMS на номер или письмом на почту: для входа и
+ * регистрации, привязки номера к аккаунту и подтверждения удаления. Адрес
+ * один — `phone` в таблицах кодов и билетов: номер начинается с «+», в почте
+ * есть «@», поэтому перепутаться они не могут.
  *
  * Код — 6 цифр, живёт 5 минут, даёт 5 попыток; в базе только его хеш. Новый
  * код на тот же номер — не чаще раза в минуту и не больше пяти в час: каждое
@@ -43,12 +45,27 @@ function smsText(code) {
   return host ? `${text}\n\n@${host} #${code}` : text;
 }
 
+export const isEmail = (address) => address.includes('@');
+
+/** Доставить код адресату; не вышло — исключение. */
+async function deliver(address, code) {
+  if (!isEmail(address)) return sendSms(address, smsText(code));
+  const sent = await sendMail({
+    to: address,
+    subject: `${code} — код для Duet`,
+    text: `Ваш код: ${code}\n\nОн действует пять минут. Никому его не сообщайте.\n\nЕсли вы не запрашивали код — просто не обращайте внимания на это письмо.`,
+  });
+  if (!sent) throw new Error('письмо не ушло');
+}
+
 /**
  * Выслать код. `purpose` — зачем он: login (вход и регистрация), link
  * (привязать номер), delete (удалить аккаунт без пароля).
  */
 export async function sendCode({ phone, purpose, userId = null }) {
-  if (!smsConfigured) throw new HttpError(503, 'Вход по SMS на этом сервере не настроен');
+  const mail = isEmail(phone);
+  if (mail && !mailConfigured) throw new HttpError(503, 'Письма на этом сервере не настроены');
+  if (!mail && !smsConfigured) throw new HttpError(503, 'Вход по SMS на этом сервере не настроен');
 
   const now = Date.now();
   const last = db.prepare('SELECT created_at FROM phone_codes WHERE phone = ? AND purpose = ? ORDER BY id DESC LIMIT 1')
@@ -59,7 +76,7 @@ export async function sendCode({ phone, purpose, userId = null }) {
   }
   const hour = db.prepare('SELECT COUNT(*) AS c FROM phone_codes WHERE phone = ? AND created_at > ?')
     .get(phone, new Date(now - 3_600_000).toISOString()).c;
-  if (hour >= HOURLY_MAX) throw new HttpError(429, 'Слишком много кодов на этот номер — попробуйте через час');
+  if (hour >= HOURLY_MAX) throw new HttpError(429, `Слишком много кодов на ${mail ? 'эту почту' : 'этот номер'} — попробуйте через час`);
 
   const code = String(randomInt(0, 1_000_000)).padStart(6, '0');
   const salt = randomBytes(16).toString('hex');
@@ -71,11 +88,11 @@ export async function sendCode({ phone, purpose, userId = null }) {
   `).run(phone, purpose, userId, hashCode(salt, code).toString('hex'), salt, new Date(now + CODE_TTL_MS).toISOString(), nowIso());
 
   try {
-    await sendSms(phone, smsText(code));
+    await deliver(phone, code);
   } catch (err) {
     db.prepare('DELETE FROM phone_codes WHERE id = ?').run(info.lastInsertRowid);
     if (err instanceof SmsError) console.error('SMS не отправлено:', err.message);
-    throw new HttpError(502, 'Не удалось отправить SMS — попробуйте позже');
+    throw new HttpError(502, `Не удалось отправить ${mail ? 'письмо' : 'SMS'} — попробуйте позже`);
   }
   return { expiresIn: CODE_TTL_MS / 1000, resendIn: RESEND_MS / 1000 };
 }
@@ -90,7 +107,7 @@ export function checkCode({ phone, purpose, code, userId = null }) {
   `).get(phone, purpose, nowIso(), userId, userId);
   if (!row) throw bad('Код устарел или не запрашивался — запросите новый');
   if (row.attempts >= ATTEMPTS) throw bad('Слишком много попыток — запросите новый код');
-  if (typeof code !== 'string' || !/^\d{6}$/.test(code.trim())) throw bad('Код — 6 цифр из SMS');
+  if (typeof code !== 'string' || !/^\d{6}$/.test(code.trim())) throw bad(`Код — 6 цифр из ${isEmail(phone) ? 'письма' : 'SMS'}`);
 
   const ok = timingSafeEqual(hashCode(row.salt, code.trim()), Buffer.from(row.code_hash, 'hex'));
   if (!ok) {
@@ -118,7 +135,7 @@ export function readTicket(token, kind) {
   const row = typeof token === 'string'
     ? db.prepare('SELECT * FROM phone_tickets WHERE token = ? AND kind = ? AND expires_at > ?').get(token, kind, nowIso())
     : null;
-  if (!row) throw bad('Вход устарел — начните заново с номера телефона');
+  if (!row) throw bad('Вход устарел — начните заново');
   return row;
 }
 
@@ -132,3 +149,6 @@ export function failTicket(row) {
 
 /** Есть ли у аккаунта пароль (у зарегистрированных по номеру — не обязательно). */
 export const hasPassword = (row) => typeof row.password_hash === 'string' && row.password_hash.startsWith('scrypt$');
+
+/** Куда слать код самому владельцу аккаунта: номер, если SMS работают, иначе почта. */
+export const contactOf = (row) => (row.phone && (smsConfigured || !row.email) ? row.phone : row.email ?? null);

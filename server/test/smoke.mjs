@@ -140,7 +140,7 @@ check('me без куки = null', r.body.user === null, JSON.stringify(r.body))
 
 console.log('\n— регистрация по логину закрыта —');
 r = await b('/auth/register', { method: 'POST', body: JSON.stringify({ username: `zed_${stamp}`, displayName: 'z', email: `zed_${stamp}@example.test`, password: 'parol12345' }) });
-check('регистрация по логину и почте — 410, только по номеру', r.status === 410, `${r.status} ${JSON.stringify(r.body)}`);
+check('регистрация по логину и паролю — 410, только по коду', r.status === 410, `${r.status} ${JSON.stringify(r.body)}`);
 r = await anon('/auth/login', { method: 'POST', body: JSON.stringify({ username: `zed_${stamp}`, password: 'parol12345' }) });
 check('и аккаунт не появился', r.status === 401, `${r.status}`);
 
@@ -2988,11 +2988,19 @@ console.log('\n— вход и регистрация по номеру —');
 // этот порт (см. README, «Тесты»). Тест читает коды из «отправленных» SMS —
 // так проверяется настоящий путь отправки, а не обходная дверь.
 const smsBox = [];
+const mailBox = [];
+let mailStatus = 200;
 let smsStatus = 201;
 const fakeTwilio = createServer((req, res) => {
   const chunks = [];
   req.on('data', (ch) => chunks.push(ch));
   req.on('end', () => {
+    // Тот же сервер изображает и Resend (RESEND_API_BASE): письма — отдельной стопкой.
+    if (req.url === '/emails') {
+      mailBox.push({ auth: req.headers.authorization, ...JSON.parse(Buffer.concat(chunks).toString()) });
+      res.writeHead(mailStatus, { 'Content-Type': 'application/json' }).end('{}');
+      return;
+    }
     smsBox.push({ path: req.url, auth: req.headers.authorization, form: new URLSearchParams(Buffer.concat(chunks).toString()) });
     res.writeHead(smsStatus, { 'Content-Type': 'application/json' }).end(JSON.stringify(smsStatus < 300 ? { sid: 'SMfake' } : { message: 'поддельная ошибка' }));
   });
@@ -3129,6 +3137,75 @@ r = await ph('/account', { method: 'DELETE', body: JSON.stringify({ code: delCod
 check('аккаунт по номеру удалён по коду', r.status === 200 && (await ph('/auth/me')).body.user === null, `${r.status}`);
 r = await oldie('/account/delete-code', { method: 'POST' });
 check('у аккаунта с паролем — удаление паролем, а не кодом', r.status === 400, `${r.status}`);
+
+console.log('\n— вход и регистрация по почте —');
+const lastMailCode = (to) => [...mailBox].reverse().find((m) => m.to === to)?.text.match(/код: (\d{6})/)?.[1] ?? null;
+const mailNew = `pochta_${stamp}@example.test`;
+const mailPost = (client, step, payload) => client(`/auth/email/${step}`, { method: 'POST', body: JSON.stringify(payload) });
+r = await anon('/auth/methods');
+check('чем можно войти — почта и номер', r.body.email === true && r.body.phone === true, JSON.stringify(r.body));
+r = await mailPost(anon, 'start', { email: 'мусор' });
+check('битая почта — 400', r.status === 400, `${r.status}`);
+const em = makeClient();
+r = await mailPost(em, 'start', { email: ` ${mailNew.toUpperCase()} ` });
+check('код отправлен, почта приведена к нижнему регистру', r.status === 200 && r.body.email === mailNew && r.body.expiresIn === 300, `${r.status} ${JSON.stringify(r.body)}`);
+check('кода в ответе нет, письмо ушло через Resend', !JSON.stringify(r.body).includes(lastMailCode(mailNew)) && mailBox.at(-1)?.auth === 'Bearer re_smoke', JSON.stringify(mailBox.at(-1)));
+r = await mailPost(em, 'start', { email: mailNew });
+check('повторный код сразу — 429', r.status === 429, `${r.status}`);
+const mailCode = lastMailCode(mailNew);
+r = await mailPost(em, 'verify', { email: mailNew, code: wrongOf(mailCode) });
+check('неверный код — 400', r.status === 400 && /Осталось попыток: 4/.test(r.body.error), JSON.stringify(r.body));
+r = await mailPost(em, 'verify', { email: mailNew, code: mailCode });
+check('верный код для новой почты — к регистрации', r.body.status === 'signup' && typeof r.body.ticket === 'string', JSON.stringify(r.body));
+const mailTicket = r.body.ticket;
+r = await signup(em, mailTicket, `pochta_${stamp}`);
+check('билет от почты не годится для регистрации по номеру', r.status === 400, `${r.status}`);
+r = await mailPost(em, 'signup', { ticket: mailTicket, username: `pochta_${stamp}`, displayName: 'Почтальон', findable: true });
+check('регистрация по почте — 201 и сразу вход', r.status === 201 && (await em('/auth/me')).body.user?.username === `pochta_${stamp}`, JSON.stringify(r.body));
+r = await em('/account');
+check('в настройках — почта, без номера, пароля и входа по логину', r.body.email === mailNew && r.body.phone === null && !r.body.hasPassword && !r.body.passwordLogin && r.body.phoneFind === 'nobody', JSON.stringify(r.body));
+
+await sleep(RESEND_WAIT);
+const em2 = makeClient();
+await mailPost(em2, 'start', { email: mailNew });
+r = await mailPost(em2, 'verify', { email: mailNew, code: lastMailCode(mailNew) });
+check('знакомая почта без пароля — сразу вход', r.body.status === 'signed-in' && (await em2('/auth/me')).body.user?.username === `pochta_${stamp}`, JSON.stringify(r.body));
+await em('/account/password', { method: 'PUT', body: JSON.stringify({ newPassword: 'dvuhetap12' }) });
+await sleep(RESEND_WAIT);
+const em3 = makeClient();
+await mailPost(em3, 'start', { email: mailNew });
+r = await mailPost(em3, 'verify', { email: mailNew, code: lastMailCode(mailNew) });
+check('с паролем — после кода спрашивают его', r.body.status === 'password' && (await em3('/auth/me')).body.user === null, JSON.stringify(r.body));
+r = await mailPost(em3, 'password', { ticket: r.body.ticket, password: 'dvuhetap12' });
+check('верный пароль — вход', r.body.status === 'signed-in', `${r.status}`);
+await em('/account/password', { method: 'DELETE', body: JSON.stringify({ currentPassword: 'dvuhetap12' }) });
+
+// Почта старого аккаунта не подтверждалась: один код внутрь не пускает, нужен пароль.
+const oldMail = `oldie_${stamp}@example.test`;
+await mailPost(makeClient(), 'start', { email: oldMail });
+r = await mailPost(makeClient(), 'verify', { email: oldMail, code: lastMailCode(oldMail) });
+check('старый аккаунт по почте — с паролем вторым шагом', r.body.status === 'password', JSON.stringify(r.body));
+
+// Номер у аккаунта по почте — дополнительный вход: его можно и убрать.
+const phoneExtra = `+9965${tail}5`;
+await em('/account/phone/start', { method: 'POST', body: JSON.stringify({ phone: phoneExtra }) });
+r = await em('/account/phone', { method: 'PUT', body: JSON.stringify({ phone: phoneExtra, code: lastCode(phoneExtra) }) });
+check('аккаунт по почте привязывает номер', r.status === 200, `${r.status}`);
+r = await em('/account/phone', { method: 'DELETE' });
+check('…и отвязывает: войти можно по почте', r.status === 200 && (await em('/account')).body.phone === null, `${r.status}`);
+
+mailStatus = 500;
+const mailFail = `sboy_${stamp}@example.test`;
+r = await mailPost(anon, 'start', { email: mailFail });
+check('письмо не ушло — 502', r.status === 502, `${r.status}`);
+mailStatus = 200;
+r = await mailPost(anon, 'start', { email: mailFail });
+check('неудачное письмо не блокирует повтор', r.status === 200, `${r.status}`);
+
+r = await em('/account/delete-code', { method: 'POST' });
+check('код для удаления — письмом', r.status === 200 && r.body.via === 'email', JSON.stringify(r.body));
+r = await em('/account', { method: 'DELETE', body: JSON.stringify({ code: lastMailCode(mailNew) }) });
+check('аккаунт по почте удалён по коду', r.status === 200 && (await em('/auth/me')).body.user === null, `${r.status}`);
 
 // Галочка «находить меня по номеру» при регистрации.
 const phoneFindable = `+9965${tail}4`;

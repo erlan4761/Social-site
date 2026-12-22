@@ -13,7 +13,7 @@ import { exportFor } from '../exportData.js';
 import { HOLD_DAYS, changeUsername, holdUsername, usernameTaken } from '../usernames.js';
 import { unpin } from '../pins.js';
 import { LAST_SEEN_OPTIONS } from '../presence.js';
-import { checkCode, hasPassword, normalizePhone, sendCode } from '../phone.js';
+import { checkCode, contactOf, hasPassword, isEmail, normalizePhone, sendCode } from '../phone.js';
 import { PHONE_PRIVACY_OPTIONS } from '../phoneBook.js';
 import {
   backupCodesLeft, issueBackupCodes, matchTotp, newSecret, otpauthUri, twoFactorOn, useSecondFactor,
@@ -25,13 +25,14 @@ import * as v from '../validate.js';
  * и удаление. Всё — только о себе, поэтому чужого id в путях нет вовсе.
  *
  * Два вида аккаунтов (см. users.password_login): старые входят по логину и
- * паролю и могут привязать номер; созданные по номеру входят только по нему, а
- * пароль у них — необязательная двухэтапная проверка.
+ * паролю и могут привязать номер; созданные по коду входят только кодом на
+ * свою почту или номер, а пароль у них — необязательная двухэтапная проверка.
  */
 export const router = Router();
 router.use(requireAuth);
 
 const WRONG_PASSWORD = 'Пароль не подходит';
+const NO_PROOF = 'Нет ни пароля, ни номера, ни почты — удаление подтвердить нечем';
 
 const me = (req) => db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
 
@@ -120,10 +121,10 @@ router.put('/phone', (req, res, next) => {
   }
 });
 
-/** Отвязать номер может только старый аккаунт: у созданного по номеру это единственный вход. */
+/** Отвязать номер можно, если войти получится и без него: по логину или по почте. */
 router.delete('/phone', (req, res) => {
   const row = me(req);
-  if (!row.password_login) {
+  if (!row.password_login && !row.email) {
     return res.status(400).json({ error: 'Номер — ваш способ входа: его можно сменить, но не убрать' });
   }
   db.prepare('UPDATE users SET phone = NULL WHERE id = ?').run(req.user.id);
@@ -185,7 +186,7 @@ const otherSessions = (userId, token) =>
 
 /**
  * Задать или сменить пароль. Сменить — по текущему; задать впервые (аккаунт
- * по номеру, двухэтапная проверка ещё не включена) — без него: текущего нет.
+ * по коду, двухэтапная проверка ещё не включена) — без него: текущего нет.
  */
 router.put('/password', async (req, res, next) => {
   try {
@@ -430,13 +431,14 @@ function deleteAccount(me) {
   files.attachment.forEach(dropAttachment);
 }
 
-/** Удаление без пароля подтверждается кодом из SMS на свой номер. */
+/** Удаление без пароля подтверждается кодом на свой номер или почту. */
 router.post('/delete-code', async (req, res, next) => {
   try {
     const row = me(req);
     if (hasPassword(row)) return res.status(400).json({ error: 'Удаление подтверждается паролем' });
-    if (!row.phone) return res.status(400).json({ error: 'Нет ни пароля, ни номера — удаление подтвердить нечем' });
-    res.json({ ok: true, ...(await sendCode({ phone: row.phone, purpose: 'delete', userId: row.id })) });
+    const contact = contactOf(row);
+    if (!contact) return res.status(400).json({ error: NO_PROOF });
+    res.json({ ok: true, via: isEmail(contact) ? 'email' : 'phone', ...(await sendCode({ phone: contact, purpose: 'delete', userId: row.id })) });
   } catch (err) {
     next(err);
   }
@@ -450,8 +452,9 @@ router.delete('/', async (req, res, next) => {
         return res.status(403).json({ error: WRONG_PASSWORD });
       }
     } else {
-      if (!row.phone) return res.status(400).json({ error: 'Нет ни пароля, ни номера — удаление подтвердить нечем' });
-      checkCode({ phone: row.phone, purpose: 'delete', code: req.body?.code, userId: row.id });
+      const contact = contactOf(row);
+      if (!contact) return res.status(400).json({ error: NO_PROOF });
+      checkCode({ phone: contact, purpose: 'delete', code: req.body?.code, userId: row.id });
     }
     deleteAccount(req.user.id);
     res.clearCookie(SESSION_COOKIE, { path: '/' });

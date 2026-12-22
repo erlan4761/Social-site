@@ -1,6 +1,6 @@
 import { db, fail } from '../store';
 
-/** Номер и коды «из SMS» — как phone.js на сервере; код витрина отдаёт в ответе. */
+/** Коды «из SMS» и «из письма» — как phone.js на сервере; код витрина отдаёт в ответе. */
 
 const CODE_TTL_MS = 5 * 60_000;
 // В витрине пауза короче серверной минуты: SMS здесь ничего не стоит.
@@ -15,6 +15,15 @@ export function normalizePhone(raw: string) {
   return phone;
 }
 
+export function normalizeEmail(raw: string) {
+  const email = String(raw ?? '').trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) fail(400, 'Некорректный email');
+  return email;
+}
+
+/** Адрес кода — номер («+…») или почта (с «@»), как на сервере. */
+export const isEmail = (address: string) => address.includes('@');
+
 type Purpose = 'login' | 'link' | 'delete';
 
 export function sendCode(phone: string, purpose: Purpose, userId: number | null = null) {
@@ -26,7 +35,7 @@ export function sendCode(phone: string, purpose: Purpose, userId: number | null 
   for (const c of db.phoneCodes) if (c.phone === phone && c.purpose === purpose) c.used = true;
   const code = String(Math.floor(Math.random() * 1_000_000)).padStart(6, '0');
   db.phoneCodes.push({ phone, purpose, userId, code, attempts: 0, expiresAt: now + CODE_TTL_MS, createdAt: now, used: false });
-  console.log(`📱 [демо] SMS для ${phone}: код ${code}`);
+  console.log(`[демо] код для ${phone}: ${code}`);
   return { ok: true as const, phone, expiresIn: CODE_TTL_MS / 1000, resendIn: RESEND_MS / 1000, demoCode: code };
 }
 
@@ -36,7 +45,7 @@ export function checkCode(phone: string, purpose: Purpose, code: string, userId:
     .at(-1);
   if (!row) fail(400, 'Код устарел или не запрашивался — запросите новый');
   if (row!.attempts >= ATTEMPTS) fail(400, 'Слишком много попыток — запросите новый код');
-  if (!/^\d{6}$/.test(String(code ?? '').trim())) fail(400, 'Код — 6 цифр из SMS');
+  if (!/^\d{6}$/.test(String(code ?? '').trim())) fail(400, `Код — 6 цифр из ${isEmail(phone) ? 'письма' : 'SMS'}`);
   if (row!.code !== code.trim()) {
     row!.attempts += 1;
     const left = ATTEMPTS - row!.attempts;
@@ -53,7 +62,7 @@ export function issueTicket(kind: 'signup' | 'password', phone: string, userId: 
 
 export function readTicket(token: string, kind: 'signup' | 'password') {
   const row = db.phoneTickets.find((x) => x.token === token && x.kind === kind && x.expiresAt > Date.now());
-  return row ?? fail(400, 'Вход устарел — начните заново с номера телефона');
+  return row ?? fail(400, 'Вход устарел — начните заново');
 }
 
 export const dropTicket = (token: string) => {
