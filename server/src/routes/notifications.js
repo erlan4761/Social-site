@@ -1,3 +1,4 @@
+import { datingBadge } from '../dating.js';
 import { Router } from 'express';
 import { db, nowIso } from '../db.js';
 import { requireAuth } from '../auth.js';
@@ -112,5 +113,5 @@ badgesRouter.get('/', (req, res) => {
     WHERE s.user_id = ? AND ${notMutedSql('channel', 's.user_id', 's.channel_id')}
   `).get(me).c;
 
-  res.json({ messages, chats, channels, notifications: unreadCount(me) });
+  res.json({ messages, chats, channels, notifications: unreadCount(me), dating: datingBadge(me) });
 });

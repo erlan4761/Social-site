@@ -357,8 +357,10 @@ export const authApi = {
       if (!convs.has(other)) convs.set(other, { with: nameOf(other), messages: [] });
       convs.get(other)!.messages.push({ id: m.id, from: m.fromId === u.id ? 'me' : nameOf(m.fromId), body: m.body, createdAt: m.createdAt });
     }
+    const dating = db.dating.profiles.find((x) => x.userId === u.id);
     return tick({
       format: 'duet-export/1',
+      dating: dating ?? null,
       exportedAt: new Date().toISOString(),
       profile: { username: u.username, displayName: u.displayName, bio: u.bio, email: u.email, phone: u.phone ?? null, createdAt: u.createdAt },
       posts: db.posts.filter((x) => x.authorId === u.id).map((x) => ({ id: x.id, body: x.body, createdAt: x.createdAt })),

@@ -1,5 +1,6 @@
 import { type BannedUser, type ModerationAction, type ModerationItem, type ReportTargetType } from '../../api';
 import { db, fail, tick } from '../store';
+import { datingAccount, datingPerson } from './dating';
 import { author, byId, requireMe } from '../model/people';
 
 /** Панель модератора в витрине — как routes/moderation.js. Смотрящий — модератор. */
@@ -20,6 +21,11 @@ function subject(type: ReportTargetType, id: number): ModerationItem['subject'] 
     const c = db.comments.find((x) => x.id === id);
     const a = c && byId(c.authorId);
     return c && a ? { authorId: a.id, author: author(a), text: c.body, createdAt: c.createdAt, postId: c.postId, banned: Boolean(a.bannedAt) } : null;
+  }
+  if (type === 'dating') {
+    const p = datingPerson(id);
+    const a = p && datingAccount(id);
+    return p && a ? { authorId: a.id, author: author(a), text: `${p.name}, ${p.city}\n${p.about}`, createdAt: a.createdAt, media: p.photos[0], banned: Boolean(a.bannedAt) } : null;
   }
   const u = byId(id);
   return u ? { authorId: u.id, author: author(u), text: u.bio, createdAt: u.createdAt, banned: Boolean(u.bannedAt) } : null;
@@ -56,6 +62,7 @@ export const moderationApi = {
     if (action === 'remove') {
       if (targetType === 'user') fail(400, 'Человека не удалить — только заблокировать');
       if (targetType === 'post') db.posts = db.posts.filter((p) => p.id !== targetId);
+      else if (targetType === 'dating') db.dating.removed.push(targetId);
       else db.comments = db.comments.filter((c) => c.id !== targetId);
     }
     if (action === 'ban') {

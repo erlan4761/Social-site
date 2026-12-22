@@ -1,3 +1,4 @@
+import { datingBadge } from './dating';
 import { type Badges } from '../../api';
 import { db, tick, fail } from '../store';
 import { requireMe } from '../model/people';
@@ -54,6 +55,7 @@ export const notificationsApi = {
         .filter((s) => !mutedFor(u.id, 'channel', s.channelId))
         .reduce((sum, s) => sum + channelUnread(s), 0),
       notifications: unreadNotifications(u.id),
+      dating: datingBadge(u.id),
     });
   },
 };

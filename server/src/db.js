@@ -814,6 +814,57 @@ db.exec(`
 }
 
 
+// Знакомства (dating.js). Голос — один на пару: like, skip или gone (совпадение
+// разорвано, больше не показывать). Совпадение — пара «меньший-больший».
+db.exec(`
+  CREATE TABLE IF NOT EXISTS dating_profiles (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id     INTEGER NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+    name        TEXT NOT NULL,
+    birth_date  TEXT NOT NULL,
+    gender      TEXT NOT NULL CHECK (gender IN ('m', 'f')),
+    looking_for TEXT NOT NULL CHECK (looking_for IN ('m', 'f', 'any')),
+    goal        TEXT NOT NULL,
+    city        TEXT NOT NULL,
+    city_key    TEXT NOT NULL,
+    about       TEXT NOT NULL DEFAULT '',
+    interests   TEXT NOT NULL DEFAULT '[]',
+    age_min     INTEGER NOT NULL DEFAULT 18,
+    age_max     INTEGER NOT NULL DEFAULT 99,
+    same_city   INTEGER NOT NULL DEFAULT 0,
+    hide_known  INTEGER NOT NULL DEFAULT 1,
+    paused      INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS dating_photos (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    profile_id INTEGER NOT NULL REFERENCES dating_profiles(id) ON DELETE CASCADE,
+    path       TEXT NOT NULL,
+    position   INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_dating_photos ON dating_photos(profile_id, position);
+  CREATE TABLE IF NOT EXISTS dating_votes (
+    from_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    to_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    vote       TEXT NOT NULL CHECK (vote IN ('like', 'skip', 'gone')),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (from_id, to_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_dating_votes_to ON dating_votes(to_id, vote, created_at);
+  CREATE INDEX IF NOT EXISTS idx_dating_votes_from ON dating_votes(from_id, created_at);
+  CREATE TABLE IF NOT EXISTS dating_matches (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    low_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    high_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    seen_low   INTEGER NOT NULL DEFAULT 0,
+    seen_high  INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (low_id, high_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_dating_matches_high ON dating_matches(high_id);
+`);
+
 /* ─ Полнотекстовый индекс записей ──────────────────────────────────────────
  *
  * Поиск людей в этом проекте пришлось писать на JS, потому что SQLite `LIKE`

@@ -27,6 +27,7 @@ const Register = lazyPage(auth, 'Register');
 const ForgotPassword = lazyPage(() => import('./pages/ForgotPassword'), 'ForgotPassword');
 const ResetPassword = lazyPage(() => import('./pages/ResetPassword'), 'ResetPassword');
 const Bookmarks = lazyPage(() => import('./pages/Bookmarks'), 'Bookmarks');
+const Dating = lazyPage(() => import('./pages/Dating'), 'Dating');
 const FollowRequests = lazyPage(() => import('./pages/FollowRequests'), 'FollowRequests');
 const Join = lazyPage(() => import('./pages/Join'), 'Join');
 const Moderation = lazyPage(() => import('./pages/Moderation'), 'Moderation');
@@ -98,6 +99,7 @@ export function App() {
                   чей-то логин. */}
               <Route path="search" element={<Search />} />
               <Route path="bookmarks" element={<Bookmarks />} />
+              <Route path="dating/:tab?" element={<Dating />} />
               <Route path="terms" element={<Terms />} />
               <Route path="privacy" element={<Privacy />} />
               <Route path="settings" element={<Settings />} />

@@ -42,6 +42,7 @@ import { router as linkPreviewRoutes } from './routes/linkPreview.js';
 import { router as callRoutes } from './routes/calls.js';
 import { router as moderationRoutes } from './routes/moderation.js';
 import { router as readAllRoutes } from './routes/readAll.js';
+import { router as datingRoutes } from './routes/dating.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 watchProcess();
@@ -124,6 +125,12 @@ app.post('/api/posts/:id/comments', perMinute(20));
 const reactLimit = perMinute(60);
 for (const path of ['/api/posts/:id/like', '/api/posts/:id/repost', '/api/posts/:id/bookmark']) app.put(path, reactLimit);
 app.put('/api/users/:username/follow', perMinute(30));
+
+// Знакомства: листают быстро, но не быстрее человека — иначе анкеты собрала бы программа.
+const datingLimit = perMinute(90);
+for (const path of ['/api/dating/people', '/api/dating/vote', '/api/dating/me', '/api/dating/settings', '/api/dating/photos', '/api/dating/matches/*splat']) {
+  app.use(path, (req, res, next) => (req.method === 'GET' && path === '/api/dating/photos' ? next() : datingLimit(req, res, next)));
+}
 
 // Писать может кто угодно кому угодно, поэтому отправку приходится ограничивать:
 // иначе открытые ЛС — готовый канал для рассылки.
@@ -259,6 +266,7 @@ app.use('/api/link-preview', linkPreviewRoutes);
 app.use('/api/calls', callRoutes);
 app.use('/api/moderation', moderationRoutes);
 app.use('/api/read-all', readAllRoutes);
+app.use('/api/dating', datingRoutes);
 
 app.use('/api', (_req, res) => res.status(404).json({ error: 'Нет такого эндпоинта' }));
 

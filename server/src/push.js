@@ -116,6 +116,9 @@ function describe(n) {
       return { title: 'Duet', body: `${who} просит подписаться на вас`, url: '/requests', tag: `follow-${n.actor_id}` };
     case 'follow_accept':
       return { title: 'Duet', body: `${who} принял(а) вашу заявку на подписку`, url: `/u/${n.actor_username}`, tag: `follow-${n.actor_id}` };
+    // Без имени: экран блокировки видят и другие.
+    case 'dating_match':
+      return { title: 'Duet', body: 'У вас новое совпадение', url: '/dating/matches', tag: 'dating' };
     case 'new_login': {
       let device = 'Новое устройство';
       try {

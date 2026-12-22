@@ -19,6 +19,7 @@ import type { ReactElement } from 'react';
 
 export type IconName =
   | 'feed'
+  | 'undo'
   | 'bookmark'
   | 'message'
   | 'bell'
@@ -111,6 +112,12 @@ const SHAPES: Record<IconName, ReactElement> = {
     <>
       <circle cx="10.6" cy="10.6" r="6.1" />
       <path d="m15.2 15.2 4.4 4.4" />
+    </>
+  ),
+  undo: (
+    <>
+      <path d="M4.6 9.4h9.2a5 5 0 0 1 0 10H9.4" />
+      <path d="M8.4 5.6 4.6 9.4l3.8 3.8" />
     </>
   ),
   heart: (

@@ -8,6 +8,7 @@
  *
  * В обычную сборку этот файл не попадает: см. переключение в api.ts.
  */
+import { datingApi } from './api/dating';
 import { deliverDueScheduled } from './model/scheduled';
 import { sweepExpired } from './model/autoDelete';
 import { seed } from './seed';
@@ -62,6 +63,7 @@ export const mockApi = rejectInsteadOfThrow({
   ...foldersApi,
   ...draftsApi,
   ...moderationApi,
+  ...datingApi,
   // Сохраняем сразу, а не только тактом: опубликовал и тут же ушёл со страницы —
   // запись не должна пропасть. Без bootDemo() (в тестах) save() ничего не делает.
 }, () => void save());

@@ -1,4 +1,4 @@
-import { type Attachment, type ChatFolder, type Media, type LastSeenPrivacy, type NotificationKind, type PrefKind, type Scheduled, type ReportReason, type ReportTargetType, ApiError, type CallRecord } from '../api';
+import { type Attachment, type ChatFolder, type DatingProfile, type Media, type LastSeenPrivacy, type NotificationKind, type PrefKind, type Scheduled, type ReportReason, type ReportTargetType, ApiError, type CallRecord } from '../api';
 
 /** Состояние витрины: типы «таблиц», объект db и мелкие помощники (id, tick, fail). */
 
@@ -190,6 +190,8 @@ export type DbScheduled = Scheduled & { userId: number; targetId: number };
 /** Сеансы — чтобы в настройках было что показать и что завершить. */
 export type DbSession = { id: number; userId: number; createdAt: string; userAgent: string | null; lastUsedAt?: string };
 
+export type DbDatingProfile = Omit<DatingProfile, 'age'> & { userId: number };
+
 /**
  * Всё состояние витрины — одним объектом: модули читают и переписывают поля
  * `db.x`, а не собственные копии. Между загрузками страницы его хранит persist.ts.
@@ -249,6 +251,14 @@ export const db = {
   /** Закреплённые старые логины — как username_holds. */
   usernameHolds: [] as { username: string; userId: number; until: number }[],
   phoneTickets: [] as { token: string; kind: 'signup' | 'password'; phone: string; userId: number | null; attempts: number; expiresAt: number }[],
+  /** Знакомства — как таблицы dating_*; сами анкеты придуманных людей — в datingPeople.ts. */
+  dating: {
+    profiles: [] as DbDatingProfile[],
+    votes: [] as { userId: number; personId: number; vote: 'like' | 'skip' | 'gone'; at: string }[],
+    matches: [] as { id: number; userId: number; personId: number; at: string; seen: boolean }[],
+    /** Анкеты, снятые модератором. */
+    removed: [] as number[],
+  },
   /** Кто вошёл в витрину; null — гость. */
   meId: null as number | null,
   nextId: 1,
