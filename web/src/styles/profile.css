@@ -408,6 +408,6 @@
 /* На телефоне три кнопки шапки — в одну строку, без «…» на отдельной. */
 @media (max-width: 46rem) {
   .profile-actions { gap: var(--s-2); }
-  .profile-actions .btn { padding-inline: 0.75rem; }
+  .profile-actions .btn { padding-inline: 0.625rem; }
   .profile-actions .profile-more { padding-inline: 0.5rem; }
 }
