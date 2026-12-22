@@ -13,6 +13,8 @@ import { Icon } from '../components/Icon';
 import { SavedAvatar } from '../components/Monogram';
 import { useSession } from '../session';
 import { useCalls } from '../calls';
+import { PHONE, useMedia } from '../useMedia';
+import { PopupMenu } from '../components/PostShare';
 import { AutoDeleteNote, AutoDeleteSelect } from '../components/chat/AutoDelete';
 import { pollEvery, useLive, useLiveConnected } from '../live';
 import { isOnline, lastSeenLabel, plural } from '../time';
@@ -47,6 +49,9 @@ function ThreadView({ username }: { username: string }) {
   const [mode, setMode] = useState<ComposerMode>(null);
   const [forwarding, setForwarding] = useState<Forwarding | null>(null);
   const [themeOpen, setThemeOpen] = useState(false);
+  const phone = useMedia(PHONE);
+  const [more, setMore] = useState<{ x: number; y: number } | null>(null);
+  const closeMore = useCallback(() => setMore(null), []);
   const [theme, setTheme] = useChatTheme('dm', username);
   const selection = useSelection(messages.map((m) => m.id));
   const [pins, setPins] = useState<PinnedPreview[]>([]);
@@ -384,29 +389,33 @@ function ThreadView({ username }: { username: string }) {
                   >
                     <Icon name="phone" />
                   </button>
-                  <button
-                    className="icon-btn"
-                    type="button"
-                    aria-label="Видеозвонок"
-                    title="Видеозвонок"
-                    disabled={calls.busy}
-                    onClick={() => calls.startCall(other, true)}
-                  >
-                    <Icon name="video" />
-                  </button>
+                  {!phone && (
+                    <button
+                      className="icon-btn"
+                      type="button"
+                      aria-label="Видеозвонок"
+                      title="Видеозвонок"
+                      disabled={calls.busy}
+                      onClick={() => calls.startCall(other, true)}
+                    >
+                      <Icon name="video" />
+                    </button>
+                  )}
                 </>
               )}
-              <button
-                className={themeOpen ? 'icon-btn on' : 'icon-btn'}
-                type="button"
-                aria-expanded={themeOpen}
-                aria-label="Оформление"
-                title="Оформление"
-                onClick={() => setThemeOpen((v) => !v)}
-              >
-                <Icon name="palette" />
-              </button>
-              {!blocked && (
+              {(!phone || blocked) && (
+                <button
+                  className={themeOpen ? 'icon-btn on' : 'icon-btn'}
+                  type="button"
+                  aria-expanded={themeOpen}
+                  aria-label="Оформление"
+                  title="Оформление"
+                  onClick={() => setThemeOpen((v) => !v)}
+                >
+                  <Icon name="palette" />
+                </button>
+              )}
+              {!blocked && !phone && (
                 <button
                   className={timerOpen || autoDelete ? 'icon-btn on' : 'icon-btn'}
                   type="button"
@@ -428,6 +437,64 @@ function ThreadView({ username }: { username: string }) {
               >
                 <Icon name="search" />
               </button>
+              {/* На телефоне пять кнопок съедали имя собеседника: редкие — в «…». */}
+              {phone && !blocked && (
+                <button
+                  className={autoDelete ? 'icon-btn on' : 'icon-btn'}
+                  type="button"
+                  aria-haspopup="menu"
+                  aria-expanded={more != null}
+                  aria-label="Ещё"
+                  title="Ещё"
+                  onClick={(e) => {
+                    const r = e.currentTarget.getBoundingClientRect();
+                    setMore(more ? null : { x: r.left, y: r.bottom + 4 });
+                  }}
+                >
+                  <Icon name="more" />
+                </button>
+              )}
+              {more && other && (
+                <PopupMenu at={more} label="Действия с перепиской" onClose={closeMore}>
+                  <button
+                    className="msg-menu-item"
+                    type="button"
+                    role="menuitem"
+                    disabled={calls.busy}
+                    onClick={() => {
+                      closeMore();
+                      calls.startCall(other, true);
+                    }}
+                  >
+                    <Icon name="video" size={18} />
+                    Видеозвонок
+                  </button>
+                  <button
+                    className="msg-menu-item"
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      closeMore();
+                      setThemeOpen((v) => !v);
+                    }}
+                  >
+                    <Icon name="palette" size={18} />
+                    Оформление
+                  </button>
+                  <button
+                    className="msg-menu-item"
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      closeMore();
+                      setTimerOpen((v) => !v);
+                    }}
+                  >
+                    <Icon name="clock" size={18} />
+                    Автоудаление
+                  </button>
+                </PopupMenu>
+              )}
             </>
           }
         />

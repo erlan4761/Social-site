@@ -100,6 +100,33 @@ mark {
 
 .skip-link:focus-visible { transform: none; }
 
+/* ─ Палец вместо мыши ──────────────────────────────────────────────────
+   Поле мельче 16px айфон при касании приближает вместе со всей страницей и
+   назад не отдаляет. Мелким кнопкам в строке добавлено невидимое поле вокруг:
+   вид тот же, а попасть легче. */
+@media (pointer: coarse) {
+  input,
+  select,
+  .composer textarea { font-size: 1rem !important; }
+
+  .act,
+  .act-danger,
+  .post-delete,
+  .post-views.as-button,
+  .profile-count,
+  .btn.link { position: relative; }
+
+  .act::after,
+  .act-danger::after,
+  .post-delete::after,
+  .post-views.as-button::after,
+  .profile-count::after,
+  .btn.link::after { content: ''; position: absolute; inset: -0.625rem -0.5rem; }
+}
+
+/* Телефон боком: содержимое не прячется под вырез экрана. */
+body { padding-inline: env(safe-area-inset-left, 0px) env(safe-area-inset-right, 0px); }
+
 /* ─ Движение ──────────────────────────────────────────────────────────
    Сквозной выключатель: гасит анимации и переходы везде, включая те, что
    появятся в задачах FE-02…FE-08. Локальные выключатели в модулях при

@@ -13,7 +13,7 @@
     "test:sms": "node --test test/sms.test.mjs",
     "test:preview": "node --test test/linkPreview.test.mjs",
     "test:strip": "node --test test/stripMetadata.test.mjs",
-    "test:unit": "node --test test/server.test.mjs test/uploadGuard.test.mjs",
+    "test:unit": "node --test test/server.test.mjs test/errorReport.test.mjs test/uploadGuard.test.mjs",
     "test:totp": "node --test test/twoFactor.test.mjs",
     "backup": "node scripts/backup.mjs",
     "moderator": "node scripts/moderator.mjs",

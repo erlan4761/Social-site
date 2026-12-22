@@ -4,6 +4,7 @@ import { App } from './App';
 import { initTheme } from './theme';
 import { captureInstallPrompt, registerServiceWorker } from './pwa';
 import { bootDemo } from './demo/mockApi';
+import { watchErrors } from './errorReport';
 // Шрифты — свои, а не с Google: чужой сервер не узнаёт, кто открыл страницу.
 import '@fontsource-variable/golos-text/wght.css';
 import '@fontsource-variable/literata/opsz.css';
@@ -18,6 +19,9 @@ initTheme();
 // Установка на экран «Домой» и пуш-уведомления (pwa.ts, public/sw.js).
 captureInstallPrompt();
 registerServiceWorker();
+
+// Сломался экран — сервер узнаёт об этом сам (errorReport.ts).
+watchErrors();
 
 const render = () =>
   createRoot(document.getElementById('root')!).render(

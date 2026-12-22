@@ -156,7 +156,7 @@
   overflow-y: auto;
 }
 
-.composer textarea::placeholder { color: var(--ink-3); }
+.composer textarea::placeholder { color: var(--ink-3); white-space: nowrap; }
 
 .composer textarea:focus {
   outline: none;
