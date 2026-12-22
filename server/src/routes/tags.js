@@ -20,9 +20,18 @@ const TRENDING_MAX = 10;
 router.get('/trending', (req, res) => {
   const since = new Date(Date.now() - TRENDING_DAYS * 24 * 60 * 60_000).toISOString();
   const tags = db.prepare(`
+    -- То же правило, что POST_VISIBLE_SQL, но списком скрытых авторов — один раз
+    -- на запрос, а не проверкой каждой записи за неделю.
+    WITH hidden AS MATERIALIZED (
+      SELECT blocked_id AS id FROM blocks WHERE blocker_id = :viewerId
+      UNION SELECT blocker_id FROM blocks WHERE blocked_id = :viewerId
+      UNION SELECT u.id FROM users u WHERE u.private = 1 AND u.id IS NOT :viewerId
+        AND NOT EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = :viewerId AND f.followee_id = u.id)
+    )
     SELECT t.tag, MAX(t.label) AS label, COUNT(*) AS count
-    FROM post_tags t JOIN posts p ON p.id = t.post_id
-    WHERE p.created_at >= :since AND ${POST_VISIBLE_SQL}
+    -- CROSS JOIN — порядок обхода: от записей недели, а не от всех тегов за всё время.
+    FROM posts p CROSS JOIN post_tags t ON t.post_id = p.id
+    WHERE p.created_at >= :since AND p.author_id NOT IN (SELECT id FROM hidden)
     GROUP BY t.tag
     ORDER BY count DESC, t.tag
     LIMIT :limit

@@ -11,6 +11,7 @@ import { db } from './db.js';
 import { pageWithPreview } from './pagePreview.js';
 import { perUser, rateLimit } from './rateLimit.js';
 import { securityHeaders } from './security.js';
+import { uploadGuard } from './uploadGuard.js';
 import { router as authRoutes } from './routes/auth.js';
 import { router as userRoutes } from './routes/users.js';
 import { router as postRoutes } from './routes/posts.js';
@@ -202,6 +203,9 @@ for (const path of ['/api/messages/*splat', '/api/chats/*splat', '/api/channels/
 }
 
 if (relaxed) console.warn('⚠  RELAX_RATE_LIMITS=1 — защита от перебора ослаблена. Только для тестов.');
+
+// Файлы — с оглядкой на память, диск и дневную норму человека.
+app.use('/api', uploadGuard({ perDay: relaxed ? Infinity : undefined }));
 
 // Живой поток и толчки участникам — до маршрутов: прослойка вешает
 // «после ответа» на запрос раньше, чем его обработает маршрут (см. live.js).

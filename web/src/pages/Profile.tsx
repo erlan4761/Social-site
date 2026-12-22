@@ -9,6 +9,7 @@ import { FollowListDialog, type FollowSide } from '../components/FollowListDialo
 import { PopupMenu } from '../components/PostShare';
 import { PostRow } from '../components/PostRow';
 import { Icon } from '../components/Icon';
+import { shrinkPhoto } from '../shrinkPhoto';
 import { LINKS_MAX, linkLabel, normalizeLinks } from '../profileLinks';
 import { ReportDialog } from '../components/ReportDialog';
 import { usePageTitle } from '../pageTitle';
@@ -656,6 +657,8 @@ function BlockedPanel() {
 }
 
 const MAX_AVATAR = 5 * 1024 * 1024;
+/** Крупнее аватар нигде не показывается — с запасом на плотные экраны. */
+const AVATAR_SIDE = 800;
 
 /** Own avatar: click the photo to replace it, no form to save. */
 function AvatarEditor({ profile, onChanged }: { profile: User; onChanged: (user: User) => void }) {
@@ -671,14 +674,15 @@ function AvatarEditor({ profile, onChanged }: { profile: User; onChanged: (user:
       setError('Аватар — только изображение');
       return;
     }
-    if (file.size > MAX_AVATAR) {
-      setError('Изображение больше 5 МБ');
-      return;
-    }
-
     setBusy(true);
     try {
-      const res = await api.setAvatar(file);
+      // Сначала уменьшаем, потом меряем: снимок с телефона почти всегда тяжелее предела.
+      const photo = await shrinkPhoto(file, AVATAR_SIDE);
+      if (photo.size > MAX_AVATAR) {
+        setError('Изображение больше 5 МБ');
+        return;
+      }
+      const res = await api.setAvatar(photo);
       onChanged(res.user);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Не удалось загрузить');
@@ -754,11 +758,12 @@ function CoverPicker({ profile, onChanged }: { profile: User; onChanged: (user: 
     }
   }
 
-  function pick(file: File | null) {
+  async function pick(file: File | null) {
     if (!file) return;
     if (!file.type.startsWith('image/')) return setError('Обложка — только изображение');
-    if (file.size > MAX_COVER) return setError('Изображение больше 8 МБ');
-    void run(() => api.setCover(file));
+    const photo = await shrinkPhoto(file);
+    if (photo.size > MAX_COVER) return setError('Изображение больше 8 МБ');
+    await run(() => api.setCover(photo));
   }
 
   return (

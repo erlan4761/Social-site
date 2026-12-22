@@ -301,25 +301,38 @@ const SUGGESTIONS_MAX = 5;
 router.get('/suggestions', (req, res) => {
   const viewerId = req.user?.id ?? null;
   const rows = db.prepare(`
+    -- Общие знакомые считаются одним проходом по чужим подпискам «моих» людей, а
+    -- не отдельно на каждого человека сети: так на трёх тысячах людей выходило
+    -- треть секунды, и на это время вставал весь сервер. Имя — только пятерым.
+    WITH mine AS MATERIALIZED (
+      SELECT followee_id AS id, rowid AS seq FROM follows WHERE follower_id = :viewerId
+    ),
+    mutual AS MATERIALIZED (
+      SELECT via.followee_id AS id, COUNT(*) AS n
+      FROM mine JOIN follows via ON via.follower_id = mine.id
+      GROUP BY via.followee_id
+    ),
+    picked AS MATERIALIZED (
+      SELECT u.id, COALESCE(m.n, 0) AS mutual_count,
+        (SELECT COUNT(*) FROM follows fc WHERE fc.followee_id = u.id) AS follower_count,
+        (SELECT MAX(lp.id) FROM posts lp WHERE lp.author_id = u.id) AS last_post
+      FROM users u LEFT JOIN mutual m ON m.id = u.id
+      WHERE u.id IS NOT :viewerId
+        AND u.banned_at IS NULL
+        AND u.id NOT IN (SELECT id FROM mine)
+        AND EXISTS (SELECT 1 FROM posts wp WHERE wp.author_id = u.id)
+        AND ${blockPairSql('u.id')}
+      ORDER BY mutual_count DESC, follower_count DESC, last_post DESC
+      LIMIT :limit
+    )
     SELECT u.id, u.username, u.display_name, u.bio, u.avatar_path, u.created_at,
-      (SELECT COUNT(*) FROM follows via
-         JOIN follows mine ON mine.followee_id = via.follower_id AND mine.follower_id = :viewerId
-       WHERE via.followee_id = u.id) AS mutual_count,
-      (SELECT mu.display_name FROM follows via2
-         JOIN follows mine2 ON mine2.followee_id = via2.follower_id AND mine2.follower_id = :viewerId
-         JOIN users mu ON mu.id = via2.follower_id
-       WHERE via2.followee_id = u.id
-       ORDER BY mine2.rowid DESC LIMIT 1) AS mutual_name,
-      (SELECT COUNT(*) FROM follows fc WHERE fc.followee_id = u.id) AS follower_count,
-      (SELECT MAX(lp.id) FROM posts lp WHERE lp.author_id = u.id) AS last_post
-    FROM users u
-    WHERE u.id IS NOT :viewerId
-      AND u.banned_at IS NULL
-      AND NOT EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = :viewerId AND f.followee_id = u.id)
-      AND EXISTS (SELECT 1 FROM posts wp WHERE wp.author_id = u.id)
-      AND ${blockPairSql('u.id')}
-    ORDER BY mutual_count DESC, follower_count DESC, last_post DESC
-    LIMIT :limit
+      p.mutual_count, p.follower_count,
+      (SELECT mu.display_name FROM mine
+         JOIN follows via ON via.follower_id = mine.id AND via.followee_id = u.id
+         JOIN users mu ON mu.id = mine.id
+       ORDER BY mine.seq DESC LIMIT 1) AS mutual_name
+    FROM picked p JOIN users u ON u.id = p.id
+    ORDER BY p.mutual_count DESC, p.follower_count DESC, p.last_post DESC
   `).all({ viewerId, limit: SUGGESTIONS_MAX });
 
   res.json({

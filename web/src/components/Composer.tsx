@@ -11,6 +11,8 @@ const LIMIT = 500;
 const MAX_BYTES = 40 * 1024 * 1024;
 /** Фото и видео в записи — до десяти; аудио — одно и отдельно. */
 const FILES_MAX = 10;
+/** Предел сервера на одну запись целиком. */
+const TOTAL_MAX = 100 * 1024 * 1024;
 
 const ACCEPT = 'image/jpeg,image/png,image/gif,image/webp,video/mp4,video/webm,audio/mpeg,audio/ogg,audio/wav';
 
@@ -82,6 +84,11 @@ export function Composer({ onPublished, onScheduled }: { onPublished: (post: Pos
     const next = [...files, ...list];
     if (next.length > 1 && next.some((f) => kindOf(f) === 'audio')) {
       setError('Аудио публикуется отдельно — одно, без фото и видео.');
+      return;
+    }
+    // Фото перед отправкой уменьшаются, поэтому в счёт идут видео и аудио.
+    if (next.reduce((sum, f) => sum + (kindOf(f) === 'image' ? 0 : f.size), 0) > TOTAL_MAX) {
+      setError(`Вместе файлы больше ${mb(TOTAL_MAX)} — разделите их на две записи.`);
       return;
     }
     if (next.length > FILES_MAX) setError(`В записи не больше ${FILES_MAX} фото и видео — лишние не добавлены.`);

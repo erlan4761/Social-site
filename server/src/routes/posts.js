@@ -232,10 +232,12 @@ router.get('/', (req, res, next) => {
       return res.status(401).json({ error: 'Войдите, чтобы смотреть подписки' });
     }
 
+    // Условие на автора — отдельным текстом, а не «:author IS NULL OR …»: с «или»
+    // SQLite не берёт индекс и ради одного профиля читает записи всей сети.
     const rows = db.prepare(`
       SELECT ${POST_COLUMNS}
       FROM posts p JOIN users u ON u.id = p.author_id
-      WHERE (:author IS NULL OR u.username = :author)
+      WHERE ${author ? 'p.author_id = (SELECT id FROM users WHERE username = :author)' : ':author IS NULL'}
         AND (:cursor IS NULL OR p.id < :cursor)
         AND ${POST_VISIBLE_SQL}
         AND ${REPOST_VISIBLE_SQL}
