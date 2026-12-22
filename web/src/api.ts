@@ -1,4 +1,5 @@
 import { mockApi } from './demo/mockApi';
+import { shrinkPhoto } from './shrinkPhoto';
 
 export type User = {
   id: number;
@@ -174,9 +175,11 @@ export type AttachmentInput = {
   videoNote?: { duration: number };
 };
 
-function attachmentForm(input: AttachmentInput) {
+async function attachmentForm(input: AttachmentInput) {
   const form = new FormData();
-  form.append('file', input.file, input.name ?? 'file');
+  const file = await shrinkPhoto(input.file);
+  // Сжатое фото могло сменить формат — тогда и имя у него новое.
+  form.append('file', file, file === input.file ? (input.name ?? 'file') : (file as File).name);
   if (input.body) form.append('body', input.body);
   if (input.replyTo != null) form.append('replyTo', String(input.replyTo));
   if (input.album) form.append('album', input.album);
@@ -684,7 +687,7 @@ const realApi = {
 
   /** Text-only posts stay JSON; a file forces multipart. */
   /** Запись: текст и до десяти фото и видео (или одно аудио); `quoteOf` — цитата чужой записи. */
-  createPost: (text: string, media?: File | File[] | null, quoteOf?: number | null, continues?: number | null) => {
+  createPost: async (text: string, media?: File | File[] | null, quoteOf?: number | null, continues?: number | null) => {
     const files = media == null ? [] : Array.isArray(media) ? media : [media];
     if (files.length === 0) {
       return request<{ post: Post }>('/posts', {
@@ -696,7 +699,7 @@ const realApi = {
     form.set('body', text);
     if (quoteOf) form.set('quoteOf', String(quoteOf));
     if (continues) form.set('continues', String(continues));
-    for (const file of files) form.append('media', file);
+    for (const file of files) form.append('media', await shrinkPhoto(file));
     return request<{ post: Post }>('/posts', { method: 'POST', body: form });
   },
 
@@ -822,10 +825,10 @@ const realApi = {
       body: body({ body: text, replyTo: replyTo ?? undefined, silent: opts.silent || undefined }),
     }),
 
-  sendAttachment: (username: string, input: AttachmentInput) =>
+  sendAttachment: async (username: string, input: AttachmentInput) =>
     request<{ message: Message }>(`/messages/${encodeURIComponent(username)}`, {
       method: 'POST',
-      body: attachmentForm(input),
+      body: await attachmentForm(input),
     }),
 
   editMessage: (username: string, id: number, text: string) =>
@@ -1073,10 +1076,10 @@ const realApi = {
       body: body({ body: text, replyTo: replyTo ?? undefined, silent: opts.silent || undefined }),
     }),
 
-  sendChatAttachment: (chatId: number, input: AttachmentInput) =>
+  sendChatAttachment: async (chatId: number, input: AttachmentInput) =>
     request<{ message: ChatMessage }>(`/chats/${chatId}/messages`, {
       method: 'POST',
-      body: attachmentForm(input),
+      body: await attachmentForm(input),
     }),
 
   editChatMessage: (chatId: number, id: number, text: string) =>
@@ -1319,10 +1322,10 @@ const realApi = {
     ),
 
   /** Публикация: текст, файл или голосовое — multipart, как в переписке. */
-  publish: (handle: string, input: { body: string } | AttachmentInput) =>
+  publish: async (handle: string, input: { body: string } | AttachmentInput) =>
     request<{ post: ChannelPost }>(`/channels/${encodeURIComponent(handle)}/posts`, {
       method: 'POST',
-      body: 'file' in input ? attachmentForm(input) : body(input),
+      body: 'file' in input ? await attachmentForm(input) : body(input),
     }),
 
   editPost: (handle: string, id: number, text: string) =>

@@ -796,7 +796,11 @@ db.exec(`
     label   TEXT NOT NULL,
     PRIMARY KEY (tag, post_id)
   );
-  CREATE INDEX IF NOT EXISTS idx_post_tags_post ON post_tags(post_id);
+  -- Популярные теги за неделю: записи недели — по первому индексу, их теги — по
+  -- второму, без чтения самих таблиц.
+  DROP INDEX IF EXISTS idx_post_tags_post;
+  CREATE INDEX IF NOT EXISTS idx_post_tags_cover ON post_tags(post_id, tag, label);
+  CREATE INDEX IF NOT EXISTS idx_posts_recent    ON posts(created_at, author_id);
 `);
 {
   const insertTag = db.prepare('INSERT OR IGNORE INTO post_tags (post_id, tag, label) VALUES (?, ?, ?)');
