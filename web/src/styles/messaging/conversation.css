@@ -629,6 +629,8 @@ a.pane-who:hover { background: var(--surface-2); }
 .voice-body { display: grid; gap: 0.25rem; flex: 1; min-width: 0; }
 
 .voice-wave {
+  max-width: 100%;
+  overflow: hidden;
   display: flex;
   align-items: center;
   gap: 2px;

@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { loadUser, requireAuth } from './auth.js';
 import { uploadsDir } from './media.js';
 import { db } from './db.js';
+import { clientErrors, reportError, shortPath, watchProcess } from './errorReport.js';
 import { pageWithPreview } from './pagePreview.js';
 import { perUser, rateLimit } from './rateLimit.js';
 import { securityHeaders } from './security.js';
@@ -43,6 +44,7 @@ import { router as moderationRoutes } from './routes/moderation.js';
 import { router as readAllRoutes } from './routes/readAll.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
+watchProcess();
 const PORT = Number(process.env.PORT) || 3001;
 
 const app = express();
@@ -63,7 +65,7 @@ app.get('/api/health', (_req, res) => {
     db.prepare('SELECT 1').get();
     res.json({ ok: true });
   } catch (err) {
-    console.error('Проверка здоровья: база не отвечает.', err);
+    reportError('Проверка здоровья: база не отвечает', err);
     res.status(503).json({ ok: false });
   }
 });
@@ -150,6 +152,9 @@ app.get('/api/channels/:handle/search', conversationSearchLimit);
 // Отложить — та же мерка, что и отправить: иначе очередь стала бы обходом лимита сообщений.
 app.post('/api/scheduled', rateLimit({ windowMs: 60_000, max: relaxed ? 10_000 : 30 }));
 app.post('/api/scheduled/*splat', rateLimit({ windowMs: 60_000, max: relaxed ? 10_000 : 30 }));
+
+// Экран сломался — браузер сообщает сам (errorReport.js). Можно и гостю, но понемногу.
+app.post('/api/client-errors', rateLimit({ windowMs: 60 * 60_000, max: relaxed ? 10_000 : 20 }), clientErrors);
 
 // Жалоба — сигнал, а не действие: десятка в час хватит любому живому человеку,
 // а поток одинаковых жалоб от одного адреса только зашумит лог.
@@ -275,7 +280,7 @@ if (indexHtml) {
   app.get(/^(?!\/(api|uploads)\/).*/, (_req, res) => res.sendFile(join(webDist, 'index.html')));
 }
 
-app.use((err, _req, res, _next) => {
+app.use((err, req, res, _next) => {
   if (err instanceof multer.MulterError) {
     const messages = {
       LIMIT_FILE_SIZE: 'Файл слишком большой',
@@ -285,7 +290,7 @@ app.use((err, _req, res, _next) => {
     return res.status(400).json({ error: messages[err.code] ?? 'Не удалось загрузить файл' });
   }
   if (err?.status) return res.status(err.status).json({ error: err.message });
-  console.error(err);
+  reportError(`${req.method} ${shortPath(req.originalUrl)}`, err);
   res.status(500).json({ error: 'Внутренняя ошибка сервера' });
 });
 

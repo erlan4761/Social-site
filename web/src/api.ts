@@ -565,6 +565,7 @@ export class ApiError extends Error {
   status: number;
   constructor(status: number, message: string) {
     super(message);
+    this.name = 'ApiError'; // сборка сжимает имена классов, а по нему отличают отказ от поломки
     this.status = status;
   }
 }

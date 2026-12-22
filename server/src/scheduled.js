@@ -1,3 +1,4 @@
+import { reportError } from './errorReport.js';
 import { backupIfDue } from './backup.js';
 import { db, nowIso } from './db.js';
 import { isBlockedPair } from './blocks.js';
@@ -97,7 +98,7 @@ export function deliverDue(now = new Date()) {
     try {
       deliver(row);
     } catch (err) {
-      console.error('Отложенное сообщение не отправлено:', err);
+      reportError('Отложенное сообщение не отправлено', err);
     }
   }
   return due.length;
@@ -113,7 +114,7 @@ export function startScheduler() {
     try {
       fn();
     } catch (err) {
-      console.error(`Такт планировщика: «${name}» не удался — повторим на следующем.`, err);
+      reportError(`Такт планировщика: «${name}» не удался, повторим на следующем`, err);
     }
   };
   const tick = () => {

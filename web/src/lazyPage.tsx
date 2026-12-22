@@ -1,5 +1,6 @@
 import { Component, lazy } from 'react';
 import type { ComponentType, ReactNode } from 'react';
+import { reportError } from './errorReport';
 
 const RELOADED_KEY = 'duet:chunk-reload';
 const RELOAD_PAUSE_MS = 60_000;
@@ -39,6 +40,10 @@ export class PageBoundary extends Component<{ at: string; children: ReactNode },
 
   static getDerivedStateFromError() {
     return { failed: true };
+  }
+
+  componentDidCatch(err: unknown) {
+    reportError(err);
   }
 
   componentDidUpdate(prev: { at: string }) {

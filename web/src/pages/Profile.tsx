@@ -865,7 +865,7 @@ function ProfileForm({
         }}
       />
 
-      <div style={{ display: 'flex', gap: '0.75rem' }}>
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.75rem' }}>
         <button className="btn" type="submit" disabled={busy}>
           {busy ? 'Сохраняю…' : 'Сохранить'}
         </button>
