@@ -1,6 +1,7 @@
 import { Suspense } from 'react';
 import { Link, Outlet, useLocation } from 'react-router-dom';
 import { PageBoundary } from '../lazyPage';
+import { LegalLinks } from './LegalLinks';
 import { LoginLink } from './LoginLink';
 
 /**
@@ -31,6 +32,7 @@ export function GuestShell() {
             </Suspense>
           </PageBoundary>
         </main>
+        <LegalLinks className="legal-links guest-foot" />
       </div>
     </>
   );

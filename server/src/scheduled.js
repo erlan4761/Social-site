@@ -1,3 +1,4 @@
+import { backupIfDue } from './backup.js';
 import { db, nowIso } from './db.js';
 import { isBlockedPair } from './blocks.js';
 import { saveMentions } from './mentions.js';
@@ -122,6 +123,7 @@ export function startScheduler() {
     step('автоудаление', sweepExpired);
     // И сеансы, которыми не пользовались дольше срока (auth.js).
     step('сеансы', sweepSessions);
+    step('резервная копия', backupIfDue);
   };
   const timer = setInterval(tick, every);
   timer.unref();

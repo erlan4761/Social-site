@@ -182,8 +182,8 @@ html:not([data-theme]) {
      в обеих темах, потому что заливка под ними своя и от темы не зависит. */
   --on-tint: #ffffff;
 
-  --ui:   "Golos Text", "Segoe UI", system-ui, sans-serif;
-  --read: "Literata", Georgia, serif;
+  --ui:   "Golos Text Variable", "Segoe UI", system-ui, sans-serif;
+  --read: "Literata Variable", Georgia, serif;
 
   /* ─ Типографическая шкала ─ к каждому размеру идут свои интерлиньяж
      (--lh-*) и трекинг (--tr-*); брать их парой, а не на глаз. */

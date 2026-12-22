@@ -403,3 +403,11 @@
 .links-field { border: 0; padding: 0; margin: 0 0 var(--s-4); display: grid; gap: var(--s-2); }
 .links-field legend { padding: 0; margin-bottom: var(--s-2); }
 .cover-actions { display: flex; align-items: center; gap: var(--s-3); flex-wrap: wrap; }
+
+.profile-more { padding-inline: 0.625rem; }
+/* На телефоне три кнопки шапки — в одну строку, без «…» на отдельной. */
+@media (max-width: 46rem) {
+  .profile-actions { gap: var(--s-2); }
+  .profile-actions .btn { padding-inline: 0.625rem; }
+  .profile-actions .profile-more { padding-inline: 0.5rem; }
+}

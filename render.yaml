@@ -14,7 +14,7 @@ services:
     # Серверу это не нужно: все его зависимости рабочие.
     buildCommand: cd server && npm ci && cd ../web && npm ci --include=dev && npm run build
     startCommand: node server/src/index.js
-    healthCheckPath: /
+    healthCheckPath: /api/health
 
     # Постоянный диск. База и загруженные файлы лежат здесь, а не рядом с
     # кодом — код перезаписывается при каждом деплое, диск переживает их все.

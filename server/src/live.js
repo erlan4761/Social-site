@@ -71,6 +71,11 @@ export function dropDeadStreams() {
   }
 }
 
+/** Сервер останавливается: потоки держали бы его открытым. Вкладки переподключатся сами. */
+export function closeStreams() {
+  for (const entry of streams) entry.res.end();
+}
+
 // Пульс: прокси и туннели рвут молчащие соединения, а заодно — проверка
 // сеансов, истёкших сами по себе.
 setInterval(() => {

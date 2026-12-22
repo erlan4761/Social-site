@@ -5538,5 +5538,26 @@ const stQuiet = (await stA('/posts', { method: 'POST', body: JSON.stringify({ bo
 r = await stA(`/posts/${stQuiet.id}/stats`);
 check('без просмотров — вовлечённость не считается', r.body.stats?.views === 0 && r.body.stats.engagement === null, JSON.stringify(r.body.stats));
 
+/* ─ Готовность к запуску: здоровье, заголовки, снимок без места съёмки ─ */
+{
+  const health = await fetch(`${BASE}/health`);
+  check('/api/health — 200 и ok', health.status === 200 && (await health.json()).ok === true, `${health.status}`);
+  const h = health.headers;
+  check('защитные заголовки на месте', h.get('x-content-type-options') === 'nosniff'
+    && /frame-ancestors 'none'/.test(h.get('content-security-policy') ?? '') && Boolean(h.get('referrer-policy')) && !h.get('x-powered-by'));
+
+  // JPEG: начало, Exif с «координатами», крошечный скан, конец.
+  const place = 'GPS-42.8746-74.5698';
+  const exif = Buffer.concat([Buffer.from('Exif\0\0', 'latin1'), Buffer.from(place)]);
+  const len = Buffer.from([0, exif.length + 2]);
+  const photo = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe1]), len, exif, Buffer.from([0xff, 0xda, 0, 2, 1, 2, 3, 0xff, 0xd9])]);
+  const form = new FormData();
+  form.append('body', 'Кадр из дома');
+  form.append('media', new Blob([photo], { type: 'image/jpeg' }), 'dom.jpg');
+  const posted = await stA('/posts', { method: 'POST', body: form });
+  const saved = await fetch(BASE.replace(/\/api$/, '') + posted.body.post?.media?.url).then((x) => x.arrayBuffer()).then((x) => Buffer.from(x));
+  check('место съёмки не доехало до сохранённого файла', posted.status === 201 && saved[0] === 0xff && !saved.includes(place), `${posted.status}`);
+}
+
 console.log(`\n${pass} ok, ${fail} fail\n`);
 process.exit(fail ? 1 : 0);

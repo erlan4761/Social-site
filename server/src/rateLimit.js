@@ -2,8 +2,13 @@
  * Small in-memory fixed-window limiter. Enough to blunt password guessing on a
  * single-process deployment; swap for a shared store if this ever runs on more
  * than one instance.
+ *
+ * `key` — чей счётчик: по умолчанию адрес, у вошедших бывает и сам человек
+ * (`perUser`): за одним адресом может сидеть целое общежитие.
  */
-export function rateLimit({ windowMs = 60_000, max = 20, cost = () => 1 } = {}) {
+export const perUser = (req) => (req.user ? `u${req.user.id}` : req.ip);
+
+export function rateLimit({ windowMs = 60_000, max = 20, cost = () => 1, key: keyOf = (req) => req.ip } = {}) {
   const hits = new Map();
 
   setInterval(() => {
@@ -13,7 +18,7 @@ export function rateLimit({ windowMs = 60_000, max = 20, cost = () => 1 } = {}) 
 
   return (req, res, next) => {
     const now = Date.now();
-    const key = req.ip;
+    const key = keyOf(req);
     let entry = hits.get(key);
 
     if (!entry || entry.resetAt <= now) {

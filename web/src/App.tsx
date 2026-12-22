@@ -33,10 +33,13 @@ const Moderation = lazyPage(() => import('./pages/Moderation'), 'Moderation');
 const Notifications = lazyPage(() => import('./pages/Notifications'), 'Notifications');
 const QrApprove = lazyPage(() => import('./pages/QrApprove'), 'QrApprove');
 const Search = lazyPage(() => import('./pages/Search'), 'Search');
+const legal = () => import('./pages/Legal');
+const Terms = lazyPage(legal, 'Terms');
+const Privacy = lazyPage(legal, 'Privacy');
 const Settings = lazyPage(() => import('./pages/Settings'), 'Settings');
 
-/** Открыто и без входа — сервер отдаёт это гостю: запись, профиль, тег. */
-const OPEN = /^\/(p|u|tag)\/[^/]+\/?$/;
+/** Открыто и без входа — сервер отдаёт это гостю: запись, профиль, тег; и правила с политикой. */
+const OPEN = /^\/(?:(?:p|u|tag)\/[^/]+|terms|privacy)\/?$/;
 
 /**
  * Одна развилка на все экраны, а не две оболочки в маршрутах: иначе переход из
@@ -95,6 +98,8 @@ export function App() {
                   чей-то логин. */}
               <Route path="search" element={<Search />} />
               <Route path="bookmarks" element={<Bookmarks />} />
+              <Route path="terms" element={<Terms />} />
+              <Route path="privacy" element={<Privacy />} />
               <Route path="settings" element={<Settings />} />
               <Route path="u/:username" element={<Profile />} />
               <Route path="p/:id" element={<PostPage />} />

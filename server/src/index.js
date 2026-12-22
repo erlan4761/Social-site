@@ -1,13 +1,16 @@
 import express from 'express';
 import cookieParser from 'cookie-parser';
 import multer from 'multer';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { loadUser, requireAuth } from './auth.js';
 import { uploadsDir } from './media.js';
-import { rateLimit } from './rateLimit.js';
+import { db } from './db.js';
+import { pageWithPreview } from './pagePreview.js';
+import { perUser, rateLimit } from './rateLimit.js';
+import { securityHeaders } from './security.js';
 import { router as authRoutes } from './routes/auth.js';
 import { router as userRoutes } from './routes/users.js';
 import { router as postRoutes } from './routes/posts.js';
@@ -31,7 +34,7 @@ import { router as pushRoutes } from './routes/push.js';
 import { emailRouter, phoneRouter } from './routes/codeLogin.js';
 import { router as qrLoginRoutes } from './routes/qrLogin.js';
 import { startScheduler } from './scheduled.js';
-import { dropDeadStreams, nudge, openStream } from './live.js';
+import { closeStreams, dropDeadStreams, nudge, openStream } from './live.js';
 import { router as draftRoutes } from './routes/drafts.js';
 import { router as linkPreviewRoutes } from './routes/linkPreview.js';
 import { router as callRoutes } from './routes/calls.js';
@@ -44,12 +47,24 @@ const PORT = Number(process.env.PORT) || 3001;
 const app = express();
 app.set('trust proxy', 1);
 
-// A browser that ignores an upload's declared Content-Type and "sniffs" the
-// bytes instead is how a renamed .html masquerading as an image would run as
-// a page. This turns that sniffing off for every response, uploads included.
-app.use((_req, res, next) => {
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  next();
+app.disable('x-powered-by');
+
+// In production the built frontend is served from the same origin.
+const webDist = join(here, '..', '..', 'web', 'dist');
+const indexHtml = existsSync(join(webDist, 'index.html')) ? readFileSync(join(webDist, 'index.html'), 'utf8') : null;
+
+app.use(securityHeaders(indexHtml ?? ''));
+
+// Хостинг спрашивает, жив ли сервер, и по ответу решает, перезапускать ли.
+// До loadUser и лимитов; база — часть «жив»: без неё не работает ничего.
+app.get('/api/health', (_req, res) => {
+  try {
+    db.prepare('SELECT 1').get();
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Проверка здоровья: база не отвечает.', err);
+    res.status(503).json({ ok: false });
+  }
 });
 
 app.use(express.json({ limit: '32kb' }));
@@ -95,6 +110,17 @@ const verifyLimit = rateLimit({ windowMs: 15 * 60_000, max: relaxed ? 10_000 : 3
 app.use('/api/auth/phone/verify', verifyLimit);
 app.use('/api/auth/email/verify', verifyLimit);
 app.delete('/api/account', passwordCheckLimit);
+
+// Записи, ответы, отметки и подписки шлют людям события и пуши — без потолка
+// один скрипт завалил бы ими всю сеть. Мерка — на человека, а не на адрес.
+const perMinute = (max) => rateLimit({ windowMs: 60_000, max: relaxed ? 10_000 : max, key: perUser });
+const postLimit = perMinute(10);
+app.post('/api/posts', postLimit);
+app.post('/api/posts/scheduled', postLimit);
+app.post('/api/posts/:id/comments', perMinute(20));
+const reactLimit = perMinute(60);
+for (const path of ['/api/posts/:id/like', '/api/posts/:id/repost', '/api/posts/:id/bookmark']) app.put(path, reactLimit);
+app.put('/api/users/:username/follow', perMinute(30));
 
 // Писать может кто угодно кому угодно, поэтому отправку приходится ограничивать:
 // иначе открытые ЛС — готовый канал для рассылки.
@@ -227,9 +253,18 @@ app.use('/api/read-all', readAllRoutes);
 
 app.use('/api', (_req, res) => res.status(404).json({ error: 'Нет такого эндпоинта' }));
 
-// In production the built frontend is served from the same origin.
-const webDist = join(here, '..', '..', 'web', 'dist');
-if (existsSync(webDist)) {
+if (indexHtml) {
+  // Запись и профиль — с превью для мессенджеров (pagePreview.js).
+  app.get(['/p/:id', '/u/:username'], (req, res, next) => {
+    const html = pageWithPreview(indexHtml, req.path, `${req.protocol}://${req.get('host')}`);
+    if (!html) return next();
+    res.set('Cache-Control', 'no-cache').type('html').send(html);
+  });
+  // В именах файлов сборки — отпечаток содержимого: их можно хранить сколько угодно.
+  app.use('/assets', express.static(join(webDist, 'assets'), { maxAge: '1y', immutable: true }));
+  // Файл прошлой сборки — честный 404, а не index.html: интерфейс по нему
+  // понимает, что вышла новая версия, и перезагружается.
+  app.use('/assets', (_req, res) => res.status(404).end());
   app.use(express.static(webDist));
   // /uploads тоже исключён: иначе удалённый файл проваливался бы сюда и
   // отдавал index.html со статусом 200 вместо честного 404.
@@ -250,7 +285,24 @@ app.use((err, _req, res, _next) => {
   res.status(500).json({ error: 'Внутренняя ошибка сервера' });
 });
 
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
   console.log(`API запущен на http://localhost:${PORT}`);
   startScheduler();
 });
+
+// Выкладка останавливает сервер сигналом: доделать начатые запросы, закрыть
+// потоки и базу — и выйти самим, пока хостинг не оборвал на полуслове.
+let stopping = false;
+function stop() {
+  if (stopping) return;
+  stopping = true;
+  server.close(() => {
+    db.close();
+    process.exit(0);
+  });
+  closeStreams();
+  server.closeIdleConnections();
+  setTimeout(() => process.exit(0), 8000).unref();
+}
+process.on('SIGTERM', stop);
+process.on('SIGINT', stop);

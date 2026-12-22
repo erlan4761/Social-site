@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { api, ApiError, type ArchiveMonth, type BlockedUser, type User, type Post } from '../api';
@@ -6,6 +6,7 @@ import { ArchivePanel } from '../components/ArchivePanel';
 import { LoginLink } from '../components/LoginLink';
 import { Monogram } from '../components/Monogram';
 import { FollowListDialog, type FollowSide } from '../components/FollowListDialog';
+import { PopupMenu } from '../components/PostShare';
 import { PostRow } from '../components/PostRow';
 import { Icon } from '../components/Icon';
 import { LINKS_MAX, linkLabel, normalizeLinks } from '../profileLinks';
@@ -36,6 +37,9 @@ export function Profile() {
   const [blockBusy, setBlockBusy] = useState(false);
   const [blockError, setBlockError] = useState<string | null>(null);
   const [reporting, setReporting] = useState(false);
+  /** Меню «Ещё» — где открыто; null — закрыто. */
+  const [more, setMore] = useState<{ x: number; y: number } | null>(null);
+  const closeMore = useCallback(() => setMore(null), []);
   // Блокировка меняет выдачу сервера, а адрес страницы остаётся прежним —
   // ленту профиля приходится просить заново.
   const [reloadKey, setReloadKey] = useState(0);
@@ -391,23 +395,55 @@ export function Profile() {
                       </>
                     )}
 
-                    <button className="act-danger" type="button" onClick={() => setReporting(true)}>
-                      Пожаловаться
+                    <button
+                      className="btn ghost profile-more"
+                      type="button"
+                      aria-haspopup="menu"
+                      aria-expanded={more != null}
+                      title="Ещё"
+                      onClick={(e) => {
+                        const r = e.currentTarget.getBoundingClientRect();
+                        setMore(more ? null : { x: r.left, y: r.bottom + 4 });
+                      }}
+                    >
+                      <Icon name="more" size={18} />
+                      <span className="sr-only">Действия с профилем</span>
                     </button>
-
-                    {!profile.blockedByMe && (
-                      <button
-                        className="act-danger"
-                        type="button"
-                        onClick={() => void setBlock(true)}
-                        disabled={blockBusy}
-                      >
-                        Заблокировать
-                      </button>
-                    )}
                   </>
                 )}
               </div>
+
+              {more && (
+                <PopupMenu at={more} label="Действия с профилем" onClose={closeMore}>
+                  <button
+                    className="msg-menu-item"
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      closeMore();
+                      setReporting(true);
+                    }}
+                  >
+                    <Icon name="flag" size={18} />
+                    Пожаловаться
+                  </button>
+                  {!profile.blockedByMe && (
+                    <button
+                      className="msg-menu-item danger"
+                      type="button"
+                      role="menuitem"
+                      disabled={blockBusy}
+                      onClick={() => {
+                        closeMore();
+                        void setBlock(true);
+                      }}
+                    >
+                      <Icon name="lock" size={18} />
+                      Заблокировать
+                    </button>
+                  )}
+                </PopupMenu>
+              )}
 
               {isMe && <BlockedPanel />}
 
