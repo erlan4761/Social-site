@@ -1,20 +1,24 @@
+import { randomBytes } from 'node:crypto';
 import { Router } from 'express';
 import { db, nowIso } from '../db.js';
 import { requireAuth } from '../auth.js';
 import { blockPairSql, isBlockedPair } from '../blocks.js';
 import { publicUrl } from '../media.js';
 import {
-  ATTACH_COLUMNS, ATTACH_INSERT_COLUMNS, FWD_COLUMNS, assertEditable, attachmentOf, attachmentUpload,
+  ATTACH_COLUMNS, ATTACH_INSERT_COLUMNS, checkAlbum, readAlbum, FWD_COLUMNS, assertEditable, attachmentOf, attachmentUpload,
   attachmentValues, chatKey, clearTyping, readSticker, copyAttachment, decorate, dropAttachment, emojiOf, extraFields,
-  forwardSource, fwdJoin, isForwarded, isTyping, readAttachment, replyIdOf, searchQuery, searchResult, searchRows,
+  forwardSource, fwdJoin, isForwarded, isSilent, isTyping, readAttachment, replyIdOf, searchQuery, searchResult, searchRows,
   setTyping,
 } from '../messageExtras.js';
 import { markNotificationsRead, notify } from '../notifications.js';
-import { dropPrefs, prefFor, prefsOf } from '../prefs.js';
+import { dropPrefs, inArchive, prefFor, prefsOf } from '../prefs.js';
 import { presenceFor } from '../presence.js';
-import { saveMentions, unreadMentions } from '../mentions.js';
+import { saveMentions } from '../mentions.js';
 import { createPoll, hasPoll, readPoll, withPolls } from '../polls.js';
-import { pin, pinnedPreview, unpin, unpinIfPinned } from '../pins.js';
+import { pin, pinsPayload, unpin, unpinIfPinned } from '../pins.js';
+import { clearDraft, draftsOf, dropDrafts } from '../drafts.js';
+import { SLOW_MODE_OPTIONS, heirOf, isAdmin, nextPostAt, outranks, postBlock, roleOf } from '../chatRoles.js';
+import { expiryFor, readAutoDelete } from '../autoDelete.js';
 import * as v from '../validate.js';
 
 export const router = Router();
@@ -61,7 +65,7 @@ const member = (row, viewerId) => ({
 });
 
 const MESSAGE_SELECT = `
-  SELECT m.id, m.chat_id, m.body, m.created_at, m.reply_to_id, m.edited_at, m.fwd_user_id, m.fwd_channel_id, m.sticker, ${ATTACH_COLUMNS},
+  SELECT m.id, m.chat_id, m.body, m.created_at, m.reply_to_id, m.edited_at, m.fwd_user_id, m.fwd_channel_id, m.sticker, m.album_id, m.expires_at, ${ATTACH_COLUMNS},
          u.id AS author_id, u.username AS author_username,
          u.display_name AS author_display_name, u.avatar_path AS author_avatar_path,
          ${FWD_COLUMNS}
@@ -84,6 +88,7 @@ const serializeMessage = (row) => ({
   },
   attachment: attachmentOf('chat', row),
   ...extraFields(row),
+  expiresAt: row.expires_at ?? null,
 });
 
 /** «Тот же чат и не от заблокированного» — граница, внутри которой ищутся
@@ -132,7 +137,7 @@ function memberChat(rawId, viewerId) {
  */
 function chatMembers(chatId) {
   return db.prepare(`
-    SELECT u.id, u.username, u.display_name, u.avatar_path, u.last_seen_at, u.last_seen_privacy
+    SELECT u.id, u.username, u.display_name, u.avatar_path, u.last_seen_at, u.last_seen_privacy, cm.role
     FROM chat_members cm JOIN users u ON u.id = cm.user_id
     WHERE cm.chat_id = ?
     ORDER BY cm.joined_at, u.id
@@ -146,26 +151,22 @@ const serializeChat = (chat, viewerId) => {
     title: chat.title,
     ownerId: chat.owner_id,
     createdAt: chat.created_at,
-    members: members.map((row) => member(row, viewerId)),
+    members: members.map((row) => ({
+      ...member(row, viewerId),
+      role: row.id === chat.owner_id ? 'owner' : row.role === 'admin' ? 'admin' : 'member',
+    })),
     memberCount: members.length,
     iAmOwner: chat.owner_id === viewerId,
+    myRole: roleOf(chat, viewerId),
+    slowMode: chat.slow_mode ?? 0,
+    adminsOnly: Boolean(chat.admins_only),
+    autoDelete: chat.auto_delete ?? 0,
+    // Когда смотрящему снова можно написать в медленном режиме; null — уже можно.
+    nextPostAt: nextPostAt(chat, viewerId),
+    // Ссылку видит каждый участник: звать людей может любой (см. POST /:id/members).
+    invite: chat.invite_token ?? null,
   };
 };
-
-/**
- * Непрочитанное по ватерлинии last_read_id. Свои сообщения не считаются, и
- * сообщения тех, с кем смотрящий в блокировке, — тоже: их не видно в чате, и
- * счётчик, который на них ссылается, невозможно обнулить чтением.
- * Та же формула, что в GET /api/badges.
- */
-function unreadIn(chatId, viewerId, lastReadId) {
-  return db.prepare(`
-    SELECT COUNT(*) AS c FROM chat_messages m
-    WHERE m.chat_id = :chatId AND m.id > :lastReadId
-      AND m.author_id <> :viewerId
-      AND ${blockPairSql('m.author_id')}
-  `).get({ chatId, lastReadId, viewerId }).c;
-}
 
 /**
  * Самая дальняя ватерлиния среди остальных участников: своё сообщение с id не
@@ -179,50 +180,85 @@ function othersReadUpTo(chatId, viewerId) {
   `).get(chatId, viewerId).top;
 }
 
-/** Последнее сообщение, видимое смотрящему, — для превью в списке чатов. */
-function lastVisibleMessage(chatId, viewerId) {
-  const row = db.prepare(`
-    ${MESSAGE_SELECT}
-    WHERE m.chat_id = :chatId AND ${blockPairSql('m.author_id')}
-    ORDER BY m.id DESC LIMIT 1
-  `).get({ chatId, viewerId });
-  if (!row) return null;
-
-  // Превью в списке: цитата и реакции там не показываются, запросы за ними не нужны.
-  const { replyToId, ...last } = serializeMessage(row);
-  // Опрос нужен и превью: по нему список пишет «Опрос: вопрос».
-  return withPolls('chat', [{ ...last, replyTo: null, reactions: [] }], viewerId, (m) => m.author.id)[0];
-}
-
 /* ─ Список и создание ──────────────────────────────────────────────────── */
 
 /**
- * Мои чаты, свежие сверху. Счётчик и превью считаются по каждому чату
- * отдельным запросом: чатов у человека десятки, а не тысячи, и три коротких
- * запроса на чат читаются куда лучше одного оконного, который пришлось бы
- * разбирать при каждой правке.
+ * Строка списка — без состава участников: список его не показывает, а у
+ * группы в 20 человек это 20 проверок «в сети» и блокировок на каждую строку.
+ * Состав приходит вместе с открытым чатом (GET /:id и /:id/messages).
  */
+const summarizeChat = (row, viewerId) => ({
+  id: row.id,
+  title: row.title,
+  ownerId: row.owner_id,
+  createdAt: row.created_at,
+  memberCount: row.member_count,
+  iAmOwner: row.owner_id === viewerId,
+  myRole: row.owner_id === viewerId ? 'owner' : row.my_role === 'admin' ? 'admin' : 'member',
+  slowMode: row.slow_mode ?? 0,
+  adminsOnly: Boolean(row.admins_only),
+  autoDelete: row.auto_delete ?? 0,
+  nextPostAt: nextPostAt(row, viewerId),
+  invite: row.invite_token ?? null,
+});
+
 router.get('/', (req, res) => {
   const me = req.user.id;
 
+  // Мои чаты, свежие сверху — одним запросом. Раньше счётчики и превью
+  // считались отдельными запросами на каждый чат ради читаемости; замер
+  // (scripts/bench-lists.mjs: 40 групп — почти тысяча запросов) это решение
+  // отменил. Подзапросы идут по индексам (chat_messages по chat_id и id).
+  //
+  // Непрочитанное — по ватерлинии last_read_id, без своих сообщений и без
+  // сообщений тех, с кем смотрящий в блокировке: их не видно в чате, и
+  // счётчик, который на них ссылается, невозможно обнулить чтением (та же
+  // формула, что в GET /api/badges). read_up_to — как othersReadUpTo выше.
   const rows = db.prepare(`
-    SELECT c.*, cm.last_read_id
+    SELECT c.*, cm.last_read_id, cm.role AS my_role,
+      (SELECT COUNT(*) FROM chat_members x WHERE x.chat_id = c.id) AS member_count,
+      (SELECT COALESCE(MAX(x.last_read_id), 0) FROM chat_members x
+        WHERE x.chat_id = c.id AND x.user_id <> :viewerId) AS read_up_to,
+      (SELECT MAX(m.id) FROM chat_messages m
+        WHERE m.chat_id = c.id AND ${blockPairSql('m.author_id')}) AS last_id,
+      (SELECT COUNT(*) FROM chat_messages m
+        WHERE m.chat_id = c.id AND m.id > cm.last_read_id AND m.author_id <> :viewerId
+          AND ${blockPairSql('m.author_id')}) AS unread,
+      (SELECT COUNT(*) FROM chat_mentions x JOIN chat_messages m ON m.id = x.message_id
+        WHERE m.chat_id = c.id AND x.user_id = :viewerId AND m.id > cm.last_read_id) AS mentions
     FROM chats c
-    JOIN chat_members cm ON cm.chat_id = c.id AND cm.user_id = ?
-  `).all(me);
+    JOIN chat_members cm ON cm.chat_id = c.id AND cm.user_id = :viewerId
+  `).all({ viewerId: me });
+
+  // Последние сообщения всех чатов — одним запросом; список id — JSON, чтобы
+  // текст запроса не зависел от их числа и подготовленный запрос не менялся.
+  const lastIds = rows.map((r) => r.last_id).filter((id) => id != null);
+  const lastRows = lastIds.length
+    ? db.prepare(`${MESSAGE_SELECT} WHERE m.id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(lastIds))
+    : [];
+  // Превью в списке: цитата и реакции там не показываются, запросы за ними не
+  // нужны. Опрос нужен — по нему список пишет «Опрос: вопрос».
+  const previews = withPolls('chat', lastRows.map((r) => {
+    const { replyToId, ...last } = serializeMessage(r);
+    return { ...last, replyTo: null, reactions: [] };
+  }), me, (m) => m.author.id);
+  const lastById = new Map(previews.map((m) => [m.id, m]));
 
   const prefs = prefsOf(me, 'chat');
+  const drafts = draftsOf(me, 'chat');
   const chats = rows.map((row) => {
-    const lastMessage = lastVisibleMessage(row.id, me);
+    const lastMessage = lastById.get(row.last_id) ?? null;
     const pref = prefFor(prefs, row.id);
     return {
-      ...serializeChat(row, me),
-      unread: unreadIn(row.id, me, row.last_read_id),
-      mentions: unreadMentions(row.id, me, row.last_read_id),
+      ...summarizeChat(row, me),
+      unread: row.unread,
+      mentions: row.mentions,
       lastMessage,
-      readUpTo: othersReadUpTo(row.id, me),
+      readUpTo: row.read_up_to,
       pinnedAt: pref.pinnedAt,
       muted: pref.muted,
+      archived: inArchive(pref, lastMessage?.createdAt),
+      draft: drafts.get(row.id) ?? null,
       // Только для сортировки, наружу не уходит: пустой чат должен стоять по
       // времени создания, иначе новый чат оказался бы в самом низу списка.
       sortKey: lastMessage ? lastMessage.createdAt : row.created_at,
@@ -305,6 +341,57 @@ router.post('/', (req, res, next) => {
   }
 });
 
+/* ─ Вступление по ссылке ──────────────────────────────────────────────────
+ * Код — 128 случайных бит: угадать его нельзя, а раздавать удобно. Ссылку
+ * создаёт, меняет и отключает владелец. По ней видно название и состав — ровно
+ * то, что нужно, чтобы решить, вступать ли; переписка — только после.
+ */
+
+const INVITE_RE = /^[A-Za-z0-9_-]{16,64}$/;
+
+function chatByInvite(raw) {
+  const token = String(raw ?? '');
+  return INVITE_RE.test(token) ? db.prepare('SELECT * FROM chats WHERE invite_token = ?').get(token) ?? null : null;
+}
+
+const INVITE_NOT_FOUND = 'Ссылка недействительна: её отключили или сменили';
+
+router.get('/join/:token', (req, res) => {
+  const chat = chatByInvite(req.params.token);
+  if (!chat) return res.status(404).json({ error: INVITE_NOT_FOUND });
+  const members = chatMembers(chat.id);
+  res.json({
+    chat: {
+      id: chat.id,
+      title: chat.title,
+      memberCount: members.length,
+      members: members.slice(0, 5).map((row) => member(row, req.user.id)),
+    },
+    member: members.some((m) => m.id === req.user.id),
+  });
+});
+
+router.post('/join/:token', (req, res) => {
+  const chat = chatByInvite(req.params.token);
+  if (!chat) return res.status(404).json({ error: INVITE_NOT_FOUND });
+  const me = req.user.id;
+  // Уже внутри — не ошибка: второй щелчок по ссылке просто открывает чат.
+  if (db.prepare('SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?').get(chat.id, me)) {
+    return res.json({ chat: serializeChat(chat, me) });
+  }
+  // С владельцем в блокировке — нельзя, как нельзя и добавить такого вручную.
+  if (isBlockedPair(me, chat.owner_id)) return res.status(403).json({ error: 'Вступить в этот чат нельзя' });
+  const { count } = db.prepare('SELECT COUNT(*) AS count FROM chat_members WHERE chat_id = ?').get(chat.id);
+  if (count + 1 > MAX_MEMBERS) return res.status(400).json({ error: TOO_MANY_MEMBERS });
+
+  // Пришедший по ссылке начинает с «сейчас»: история видна, но сотня старых
+  // сообщений не падает на него непрочитанными.
+  const top = db.prepare('SELECT COALESCE(MAX(id), 0) AS top FROM chat_messages WHERE chat_id = ?').get(chat.id).top;
+  db.prepare('INSERT INTO chat_members (chat_id, user_id, joined_at, last_read_id) VALUES (?, ?, ?, ?)')
+    .run(chat.id, me, nowIso(), top);
+  res.status(201).json({ chat: serializeChat(chat, me) });
+});
+
 /* ─ Один чат ───────────────────────────────────────────────────────────── */
 
 router.get('/:id', (req, res) => {
@@ -320,12 +407,29 @@ router.patch('/:id', (req, res, next) => {
     if (!chat) return res.status(404).json({ error: NOT_FOUND });
     // Здесь уже 403, а не 404: членство подтверждено, чат человек и так видит,
     // скрывать его существование не от кого.
-    if (chat.owner_id !== req.user.id) {
-      return res.status(403).json({ error: 'Переименовать чат может только владелец' });
+    if (!isAdmin(chat, req.user.id)) {
+      return res.status(403).json({ error: 'Менять группу могут владелец и администраторы' });
     }
 
-    const title = v.str(req.body?.title, 'название чата', { min: 1, max: MAX_TITLE });
-    db.prepare('UPDATE chats SET title = ? WHERE id = ?').run(title, chat.id);
+    // Любое подмножество: название, медленный режим, «пишут только администраторы».
+    const changes = {};
+    if (req.body?.title !== undefined) changes.title = v.str(req.body.title, 'название чата', { min: 1, max: MAX_TITLE });
+    if (req.body?.slowMode !== undefined) {
+      if (!SLOW_MODE_OPTIONS.includes(req.body.slowMode)) {
+        return res.status(400).json({ error: `Медленный режим — одно из: ${SLOW_MODE_OPTIONS.join(', ')} секунд` });
+      }
+      changes.slow_mode = req.body.slowMode;
+    }
+    const autoDelete = readAutoDelete(req.body?.autoDelete);
+    if (autoDelete !== undefined) changes.auto_delete = autoDelete;
+    if (req.body?.adminsOnly !== undefined) {
+      if (typeof req.body.adminsOnly !== 'boolean') return res.status(400).json({ error: 'adminsOnly — да или нет' });
+      changes.admins_only = req.body.adminsOnly ? 1 : 0;
+    }
+    if (Object.keys(changes).length === 0) return res.status(400).json({ error: 'Нечего менять' });
+    for (const [column, value] of Object.entries(changes)) {
+      db.prepare(`UPDATE chats SET ${column} = ? WHERE id = ?`).run(value, chat.id);
+    }
 
     const updated = db.prepare('SELECT * FROM chats WHERE id = ?').get(chat.id);
     res.json({ chat: serializeChat(updated, req.user.id) });
@@ -354,7 +458,26 @@ router.delete('/:id', (req, res) => {
   files.forEach(dropAttachment);
   unpin('chat', chat.id);
   dropPrefs({ kind: 'chat', targetId: chat.id });
+  dropDrafts('chat', chat.id);
   res.json({ ok: true });
+});
+
+/** Создать или сменить ссылку-приглашение: прежняя сразу перестаёт работать. */
+router.post('/:id/invite', (req, res) => {
+  const chat = memberChat(req.params.id, req.user.id);
+  if (!chat) return res.status(404).json({ error: NOT_FOUND });
+  if (!isAdmin(chat, req.user.id)) return res.status(403).json({ error: 'Ссылкой-приглашением управляют владелец и администраторы' });
+  const token = randomBytes(16).toString('base64url');
+  db.prepare('UPDATE chats SET invite_token = ? WHERE id = ?').run(token, chat.id);
+  res.json({ invite: token });
+});
+
+router.delete('/:id/invite', (req, res) => {
+  const chat = memberChat(req.params.id, req.user.id);
+  if (!chat) return res.status(404).json({ error: NOT_FOUND });
+  if (!isAdmin(chat, req.user.id)) return res.status(403).json({ error: 'Ссылкой-приглашением управляют владелец и администраторы' });
+  db.prepare('UPDATE chats SET invite_token = NULL WHERE id = ?').run(chat.id);
+  res.json({ invite: null });
 });
 
 /* ─ Сообщения ──────────────────────────────────────────────────────────── */
@@ -390,19 +513,31 @@ router.get('/:id/messages', (req, res) => {
     .filter((u) => u.id !== me && isTyping(chatKey(chat.id), u.id) && !isBlockedPair(me, u.id))
     .map((u) => ({ id: u.id, displayName: u.display_name }));
 
+  // Непрочитанные упоминания — для кнопки «@»: только с первой страницей и до
+  // того, как клиент отметит чат прочитанным, — иначе их уже не было бы.
+  const unreadMentions = cursor != null ? undefined : db.prepare(`
+    SELECT m.id FROM chat_mentions x
+    JOIN chat_messages m ON m.id = x.message_id
+    JOIN chat_members cm ON cm.chat_id = m.chat_id AND cm.user_id = :viewerId
+    WHERE m.chat_id = :chatId AND x.user_id = :viewerId AND m.id > cm.last_read_id AND ${blockPairSql('m.author_id')}
+    ORDER BY m.id LIMIT 100
+  `).all({ chatId: chat.id, viewerId: me }).map((r) => r.id);
+
   res.json({
     chat: serializeChat(chat, me),
     messages: decorateChat(page.map(serializeMessage).reverse(), chat.id, me),
     nextCursor: hasMore ? page.at(-1).id : null,
+    ...(unreadMentions ? { unreadMentions } : {}),
     readUpTo: othersReadUpTo(chat.id, me),
     typing,
-    pinned: pinnedPreview('chat', chat.id, (id) => chatMessage(chat.id, id, me)),
+    ...pinsPayload('chat', chat.id, (id) => chatMessage(chat.id, id, me)),
   });
 });
 
 /**
  * Написать в чат: обычное сообщение, ответ (`replyTo` — сообщение этого же
- * чата) или пересылка (`forward: {from: 'dm'|'chat', id}`).
+ * чата) или пересылка (`forward: {from: 'dm'|'chat'|'channel', id}`, с `album` —
+ * снимок пересылаемого альбома).
  */
 router.post('/:id/messages', attachmentUpload.single('file'), async (req, res, next) => {
   let attachment = null;
@@ -410,6 +545,17 @@ router.post('/:id/messages', attachmentUpload.single('file'), async (req, res, n
     const me = req.user.id;
     const chat = memberChat(req.params.id, me);
     if (!chat) return res.status(404).json({ error: NOT_FOUND });
+    // Альбом в медленном режиме — одно сообщение, как в Телеграме: второй и
+    // следующие снимки того же альбома режим не задерживает (их не больше десяти).
+    // Пересылаемый альбом — такой же: `album` рядом с `forward`.
+    const album = req.file || req.body?.forward != null ? readAlbum(req.body?.album) : null;
+    const albumRows = album ? db.prepare('SELECT author_id, chat_id FROM chat_messages WHERE album_id = ?').all(album) : [];
+    const continuing = albumRows.length > 0 && albumRows.every((r) => r.author_id === me && r.chat_id === chat.id);
+    const blocked = postBlock(chat, me, { ignoreSlowMode: continuing });
+    if (blocked) {
+      if (blocked.retryAfter) res.set('Retry-After', String(blocked.retryAfter));
+      return res.status(blocked.status).json({ error: blocked.error });
+    }
 
     // Опрос — JSON с полем poll: вопрос становится текстом сообщения.
     const poll = req.file || req.body?.poll == null ? null : readPoll(req.body.poll);
@@ -431,25 +577,28 @@ router.post('/:id/messages', attachmentUpload.single('file'), async (req, res, n
 
     // Файл — последним, как в ЛС: отказ не должен оставлять сироту на диске.
     attachment = forward ? await copyAttachment(forward.attachment) : await readAttachment(req.file, req.body);
+    checkAlbum(album, attachment, albumRows, (r) => r.author_id === me && r.chat_id === chat.id);
 
     const info = db.prepare(`
-      INSERT INTO chat_messages (chat_id, author_id, body, created_at, reply_to_id, fwd_user_id, fwd_channel_id, sticker, ${ATTACH_INSERT_COLUMNS})
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(chat.id, me, body, nowIso(), replyTo, forward?.fwdUserId ?? null, forward?.fwdChannelId ?? null, sticker ?? forward?.sticker ?? null, ...attachmentValues(attachment));
+      INSERT INTO chat_messages (chat_id, author_id, body, created_at, reply_to_id, fwd_user_id, fwd_channel_id, sticker, album_id, expires_at, ${ATTACH_INSERT_COLUMNS})
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(chat.id, me, body, nowIso(), replyTo, forward?.fwdUserId ?? null, forward?.fwdChannelId ?? null, sticker ?? forward?.sticker ?? null, album, expiryFor('chat', chat.id), ...attachmentValues(attachment));
 
     if (poll) createPoll('chat', Number(info.lastInsertRowid), poll);
     clearTyping(chatKey(chat.id), me);
+    if (!poll && !sticker && !forward) clearDraft(me, 'chat', chat.id);
 
     // Событие каждому участнику, кроме автора. Блокировку и схлопывание по
     // чату notify() берёт на себя: на чат приходится максимум одно
     // непрочитанное событие, иначе лента стала бы копией переписки.
     const others = db.prepare('SELECT user_id FROM chat_members WHERE chat_id = ? AND user_id <> ?')
       .all(chat.id, me);
+    const silent = isSilent(req.body?.silent);
     for (const member of others) {
-      notify({ userId: member.user_id, actorId: me, kind: 'chat_message', chatId: chat.id });
+      notify({ userId: member.user_id, actorId: me, kind: 'chat_message', chatId: chat.id, silent });
     }
     // У пересланного чужие слова: упоминания в них не зовут никого.
-    if (!forward) saveMentions({ chatId: chat.id, messageId: Number(info.lastInsertRowid), authorId: me, body });
+    if (!forward) saveMentions({ chatId: chat.id, messageId: Number(info.lastInsertRowid), authorId: me, body, silent });
 
     const row = db.prepare(`${MESSAGE_SELECT} WHERE m.id = ?`).get(Number(info.lastInsertRowid));
     res.status(201).json({ message: decorateChat([serializeMessage(row)], chat.id, me)[0] });
@@ -527,8 +676,8 @@ router.delete('/:id/messages/:mid', (req, res) => {
 
   const msg = chatMessage(chat.id, req.params.mid, me);
   if (!msg) return res.status(404).json({ error: MESSAGE_NOT_FOUND });
-  if (msg.author_id !== me && chat.owner_id !== me) {
-    return res.status(403).json({ error: 'Удалить можно только своё сообщение' });
+  if (msg.author_id !== me && !outranks(chat, me, msg.author_id)) {
+    return res.status(403).json({ error: 'Удалить можно своё сообщение, а администратору — сообщения участников' });
   }
 
   db.prepare('DELETE FROM chat_messages WHERE id = ?').run(msg.id);
@@ -581,20 +730,83 @@ router.put('/:id/messages/:mid/pin', (req, res) => {
   const me = req.user.id;
   const chat = memberChat(req.params.id, me);
   if (!chat) return res.status(404).json({ error: NOT_FOUND });
-  if (chat.owner_id !== me) return res.status(403).json({ error: 'Закреплять сообщения может только владелец чата' });
+  if (!isAdmin(chat, me)) return res.status(403).json({ error: 'Закреплять сообщения могут владелец и администраторы' });
   const msg = chatMessage(chat.id, req.params.mid, me);
   if (!msg) return res.status(404).json({ error: MESSAGE_NOT_FOUND });
   pin('chat', chat.id, msg.id, me);
-  res.json({ pinned: pinnedPreview('chat', chat.id, (id) => chatMessage(chat.id, id, me)) });
+  res.json(pinsPayload('chat', chat.id, (id) => chatMessage(chat.id, id, me)));
 });
 
+/** Открепить все закреплённые группы. */
 router.delete('/:id/pin', (req, res) => {
   const me = req.user.id;
   const chat = memberChat(req.params.id, me);
   if (!chat) return res.status(404).json({ error: NOT_FOUND });
-  if (chat.owner_id !== me) return res.status(403).json({ error: 'Откреплять сообщения может только владелец чата' });
+  if (!isAdmin(chat, me)) return res.status(403).json({ error: 'Откреплять сообщения могут владелец и администраторы' });
   unpin('chat', chat.id);
-  res.json({ ok: true });
+  res.json({ ok: true, pinned: null, pins: [] });
+});
+
+/** Открепить одно из закреплённых. */
+router.delete('/:id/messages/:mid/pin', (req, res) => {
+  const me = req.user.id;
+  const chat = memberChat(req.params.id, me);
+  if (!chat) return res.status(404).json({ error: NOT_FOUND });
+  if (!isAdmin(chat, me)) return res.status(403).json({ error: 'Откреплять сообщения могут владелец и администраторы' });
+  const id = Number.parseInt(req.params.mid, 10);
+  if (!Number.isSafeInteger(id) || id <= 0) return res.status(404).json({ error: MESSAGE_NOT_FOUND });
+  unpin('chat', chat.id, id);
+  res.json(pinsPayload('chat', chat.id, (x) => chatMessage(chat.id, x, me)));
+});
+
+/**
+ * Кто прочитал своё сообщение — как в группах Телеграма: только автору и по
+ * тем же ватерлиниям, что дают две галочки. Прочитал — ватерлиния участника не
+ * ниже id сообщения. Времени нет: ватерлиния двигается целиком, и «прочитано в
+ * 15:00» было бы временем последнего захода, а не этого сообщения.
+ *
+ * Те, с кем автор в блокировке, не считаются ни в одну сторону: этого
+ * сообщения они не видят, их ватерлиния над ним ничего не значит.
+ */
+router.get('/:id/messages/:mid/readers', (req, res) => {
+  const me = req.user.id;
+  const chat = memberChat(req.params.id, me);
+  if (!chat) return res.status(404).json({ error: NOT_FOUND });
+  const msg = chatMessage(chat.id, req.params.mid, me);
+  if (!msg) return res.status(404).json({ error: MESSAGE_NOT_FOUND });
+  if (msg.author_id !== me) return res.status(403).json({ error: 'Кто прочитал, видно только автору сообщения' });
+
+  const rows = db.prepare(`
+    SELECT u.id, u.username, u.display_name, u.avatar_path, u.last_seen_at, u.last_seen_privacy, cm.last_read_id
+    FROM chat_members cm JOIN users u ON u.id = cm.user_id
+    WHERE cm.chat_id = :chatId AND cm.user_id <> :viewerId AND ${blockPairSql('cm.user_id')}
+    ORDER BY u.display_name
+  `).all({ chatId: chat.id, viewerId: me });
+  res.json({
+    read: rows.filter((r) => r.last_read_id >= msg.id).map((r) => member(r, me)),
+    unread: rows.filter((r) => r.last_read_id < msg.id).map((r) => member(r, me)),
+  });
+});
+
+/**
+ * Кто поставил реакции — как в группах Телеграма: любому участнику, свежие
+ * сверху. Те, с кем смотрящий в блокировке, не показываются — как и в
+ * счётчиках реакций. В канале такого списка нет: там реакции анонимны.
+ */
+router.get('/:id/messages/:mid/reactions', (req, res) => {
+  const me = req.user.id;
+  const chat = memberChat(req.params.id, me);
+  if (!chat) return res.status(404).json({ error: NOT_FOUND });
+  const msg = chatMessage(chat.id, req.params.mid, me);
+  if (!msg) return res.status(404).json({ error: MESSAGE_NOT_FOUND });
+
+  const rows = db.prepare(`
+    SELECT r.emoji, r.created_at, u.id, u.username, u.display_name, u.avatar_path, u.last_seen_at, u.last_seen_privacy
+    FROM chat_message_reactions r JOIN users u ON u.id = r.user_id
+    WHERE r.message_id = :messageId AND ${blockPairSql('r.user_id')}
+    ORDER BY r.created_at DESC, r.user_id
+  `).all({ messageId: msg.id, viewerId: me });
+  res.json({ reactions: rows.map((r) => ({ emoji: r.emoji, at: r.created_at, user: member(r, me) })) });
 });
 
 router.put('/:id/read', (req, res) => {
@@ -617,6 +829,23 @@ router.put('/:id/read', (req, res) => {
 });
 
 /* ─ Участники ──────────────────────────────────────────────────────────── */
+
+/** Сделать участника администратором или вернуть в участники — только владелец. */
+function setAdmin(req, res, admin) {
+  const me = req.user.id;
+  const chat = memberChat(req.params.id, me);
+  if (!chat) return res.status(404).json({ error: NOT_FOUND });
+  if (chat.owner_id !== me) return res.status(403).json({ error: 'Назначать администраторов может только владелец' });
+  const target = findUserByName(req.params.username);
+  const role = target ? roleOf(chat, target.id) : null;
+  if (!role) return res.status(404).json({ error: 'Участник не найден' });
+  if (role === 'owner') return res.status(400).json({ error: 'Владелец и так главный' });
+  db.prepare('UPDATE chat_members SET role = ? WHERE chat_id = ? AND user_id = ?').run(admin ? 'admin' : 'member', chat.id, target.id);
+  res.json({ chat: serializeChat(chat, me) });
+}
+
+router.put('/:id/admins/:username', (req, res) => setAdmin(req, res, true));
+router.delete('/:id/admins/:username', (req, res) => setAdmin(req, res, false));
 
 /**
  * Добавлять может любой участник: чат — общая комната, а не собственность
@@ -675,8 +904,8 @@ router.delete('/:id/members/:username', (req, res, next) => {
     if (!member) return res.status(404).json({ error: 'Участник не найден' });
 
     const leaving = target.id === me;
-    if (!leaving && chat.owner_id !== me) {
-      return res.status(403).json({ error: 'Удалять участников может только владелец' });
+    if (!leaving && !outranks(chat, me, target.id)) {
+      return res.status(403).json({ error: 'Удалять участников могут владелец, а администраторы — только обычных участников' });
     }
 
     let orphaned = [];
@@ -685,6 +914,7 @@ router.delete('/:id/members/:username', (req, res, next) => {
       db.prepare('DELETE FROM chat_members WHERE chat_id = ? AND user_id = ?').run(chat.id, target.id);
       // Закреплённый у ушедшего чат не должен занимать место в его лимите.
       dropPrefs({ userId: target.id, kind: 'chat', targetId: chat.id });
+      clearDraft(target.id, 'chat', chat.id);
 
       // Ушедший не должен остаться с непрочитанными событиями о чате, который
       // теперь отвечает ему 404: это была бы битая ссылка в ленте событий.
@@ -692,11 +922,9 @@ router.delete('/:id/members/:username', (req, res, next) => {
       db.prepare('DELETE FROM notifications WHERE user_id = ? AND chat_id = ? AND read_at IS NULL')
         .run(target.id, chat.id);
 
-      const rest = db.prepare(
-        'SELECT user_id FROM chat_members WHERE chat_id = ? ORDER BY joined_at, user_id LIMIT 1',
-      ).get(chat.id);
+      const heir = heirOf(chat.id, target.id);
 
-      if (!rest) {
+      if (heir == null) {
         // Ушёл последний — чат больше некому открыть. Сообщения и события
         // уходят каскадом, файлы вложений — после COMMIT.
         orphaned = chatAttachments(chat.id);
@@ -704,9 +932,10 @@ router.delete('/:id/members/:username', (req, res, next) => {
         unpin('chat', chat.id);
         dropPrefs({ kind: 'chat', targetId: chat.id });
       } else if (chat.owner_id === target.id) {
-        // Владение переходит старейшему участнику: чат без владельца нельзя
-        // было бы ни переименовать, ни удалить.
-        db.prepare('UPDATE chats SET owner_id = ? WHERE id = ?').run(rest.user_id, chat.id);
+        // Владение переходит старейшему администратору, а без них — старейшему
+        // участнику: чат без владельца нельзя было бы ни настроить, ни удалить.
+        db.prepare('UPDATE chats SET owner_id = ? WHERE id = ?').run(heir, chat.id);
+        db.prepare("UPDATE chat_members SET role = 'member' WHERE chat_id = ? AND user_id = ?").run(chat.id, heir);
       }
 
       db.exec('COMMIT');

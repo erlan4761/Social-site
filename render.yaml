@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: hronika
+    name: duet
     runtime: node
     # Starter, а не free: на бесплатном тарифе диск не подключается, и база
     # с перепиской обнулялась бы при каждом перезапуске.
@@ -35,4 +35,24 @@ services:
       # сервиса. Можно оставить пустым — тогда письма сброса пароля печатаются
       # в лог сервиса, а не уходят на почту.
       - key: RESEND_API_KEY
+        sync: false
+      # Вход по номеру: SMS платные — провайдер подключается вашим аккаунтом.
+      # twilio или smsru; Render спросит значения при создании сервиса. Пустые —
+      # вход по номеру ответит «не настроен», а старые аккаунты войдут по логину.
+      - key: SMS_PROVIDER
+        sync: false
+      - key: TWILIO_ACCOUNT_SID
+        sync: false
+      - key: TWILIO_AUTH_TOKEN
+        sync: false
+      - key: TWILIO_FROM
+        sync: false
+      - key: SMSRU_API_ID
+        sync: false
+      # Необязательно: TURN-сервер для звонков через строгие сети (см. README).
+      - key: TURN_URLS
+        sync: false
+      - key: TURN_USERNAME
+        sync: false
+      - key: TURN_CREDENTIAL
         sync: false

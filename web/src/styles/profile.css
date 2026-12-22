@@ -34,6 +34,14 @@
   margin: 0.125rem 0 var(--s-3);
 }
 
+/* Номер — под логином, тем же тихим цветом: это контакт, а не заголовок. */
+.profile-phone {
+  margin: calc(-1 * var(--s-2)) 0 var(--s-3);
+  font-size: var(--t-meta);
+}
+.profile-phone a { color: var(--ink-2); text-decoration: none; }
+.profile-phone a:hover { text-decoration: underline; }
+
 .profile-bio {
   font-family: var(--read);
   font-size: var(--t-read);
@@ -306,3 +314,92 @@
 
 .settings-actions { display: flex; flex-wrap: wrap; gap: var(--s-2); margin-bottom: var(--s-4); }
 .settings-actions:empty { display: none; }
+
+/* ─ Панель модератора ─────────────────────────────────────────────────── */
+.mod-tabs { display: flex; gap: var(--s-2); margin-bottom: var(--s-4); flex-wrap: wrap; }
+.mod-list { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--s-3); }
+.mod-card {
+  display: grid;
+  gap: var(--s-2);
+  padding: var(--s-3) var(--s-4);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface);
+}
+.mod-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s-2) var(--s-3); }
+.mod-kind { font-size: var(--t-micro); font-weight: 600; color: var(--ink-2); }
+.mod-count { font-size: var(--t-meta); font-weight: 600; color: var(--danger); }
+.mod-meta { font-size: var(--t-micro); color: var(--ink-3); display: block; }
+.mod-head .mod-meta { display: inline; margin-left: auto; }
+.mod-who { display: flex; align-items: center; gap: var(--s-2); color: inherit; text-decoration: none; font-size: 0.875rem; }
+.mod-subject { display: grid; gap: var(--s-2); justify-items: start; }
+.mod-text { margin: 0; font-family: var(--read); white-space: pre-wrap; overflow-wrap: anywhere; }
+.mod-text.gone { color: var(--ink-3); font-style: italic; }
+.mod-media { max-width: 12rem; max-height: 9rem; border-radius: var(--r-sm); object-fit: cover; }
+.mod-notes { margin: 0; padding-left: var(--s-4); font-size: var(--t-meta); color: var(--ink-2); }
+
+/* Счётчики в профиле — кнопки: по нажатию открываются списки. */
+.profile-count {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-color: var(--line-strong);
+  text-underline-offset: 3px;
+}
+.profile-count:hover { color: var(--ink); text-decoration-color: currentColor; }
+.profile-count:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
+
+/* ─ Окно «Подписчики / Подписки» ─ */
+.follow-tabs { display: flex; gap: var(--s-1); margin-bottom: var(--s-3); border-bottom: 1px solid var(--line); }
+.follow-tab {
+  padding: var(--s-2) var(--s-3);
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: none;
+  color: var(--ink-2);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+.follow-tab span { color: var(--ink-3); font-weight: 400; font-variant-numeric: tabular-nums; }
+.follow-tab.on { color: var(--ink); border-bottom-color: var(--accent); }
+.follow-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.follow-list { max-height: min(60vh, 32rem); overflow-y: auto; }
+.follow-people { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--s-1); }
+.follow-people li { display: flex; align-items: center; gap: var(--s-3); padding: var(--s-1) 0; }
+.follow-person { display: flex; align-items: center; gap: var(--s-3); flex: 1; min-width: 0; color: inherit; text-decoration: none; }
+.follow-who { display: grid; min-width: 0; }
+.follow-who strong { font-weight: 600; }
+.follow-who span { font-size: var(--t-meta); color: var(--ink-3); }
+.follow-who .follow-bio { color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.follow-person:hover strong { text-decoration: underline; text-underline-offset: 2px; }
+.follow-more { margin: var(--s-3) auto 0; display: block; }
+
+/* Закрытый профиль: замок рядом с именем — тихо, цветом второго плана. */
+.profile-lock { display: inline-flex; vertical-align: middle; margin-left: 0.5rem; color: var(--ink-3); }
+
+/* Заявки на подписку: «Принять» и «Отклонить» в одной строке с человеком. */
+.follow-people.requests li { flex-wrap: wrap; }
+
+/* ─ Обложка и ссылки ───────────────────────────────────────────────────
+   Обложка — полоса 3:1 над шапкой, обрезанная по кадру; ссылки — строкой
+   под «о себе», цветом ссылки, со значком цепочки. */
+.profile-cover {
+  display: block;
+  width: 100%;
+  aspect-ratio: 3 / 1;
+  object-fit: cover;
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  margin-bottom: var(--s-4);
+}
+.profile-links { list-style: none; margin: var(--s-2) 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: var(--s-1) var(--s-4); }
+.profile-links a { display: inline-flex; align-items: center; gap: 0.375rem; color: var(--accent); text-decoration: none; font-size: var(--t-meta); overflow-wrap: anywhere; }
+.profile-links a:hover { text-decoration: underline; text-underline-offset: 2px; }
+.links-field { border: 0; padding: 0; margin: 0 0 var(--s-4); display: grid; gap: var(--s-2); }
+.links-field legend { padding: 0; margin-bottom: var(--s-2); }
+.cover-actions { display: flex; align-items: center; gap: var(--s-3); flex-wrap: wrap; }

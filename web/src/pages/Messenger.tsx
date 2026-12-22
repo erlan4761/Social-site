@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Outlet, useMatch, useNavigate } from 'react-router-dom';
+import { Outlet, useLocation, useMatch, useNavigate } from 'react-router-dom';
 import { api, ApiError, type Author, type Channel, type ChatFolder } from '../api';
 import { Icon } from '../components/Icon';
 import { Monogram, SavedAvatar } from '../components/Monogram';
@@ -10,10 +10,11 @@ import { ChannelAvatar, ChatRow, ChannelRow, DmRow } from '../components/messeng
 import { FolderTab } from '../components/messenger/FolderTab';
 import { RowMenu } from '../components/messenger/RowMenu';
 import { fold, folderRow, matches, rows, SAVED_TITLE } from '../components/messenger/rows';
-import { folderUnread, inFolder, readActiveFolder, toggleInFolder, writeActiveFolder } from '../folders';
+import { folderUnread, inFolder, inUnread, readActiveFolder, toggleInFolder, unreadChats, writeActiveFolder, type ActiveTab } from '../folders';
 import { useSession } from '../session';
 import { pollEvery, useLive, useLiveConnected } from '../live';
 import { plural } from '../time';
+import { looksLikePhone } from '../phone';
 import type { Row } from '../components/messenger/rows';
 
 /** Список обновляется сам: в две колонки он всё время на виду, и новое
@@ -25,6 +26,10 @@ const SEARCH_DEBOUNCE_MS = 250;
 /** Что получает открытая переписка от мессенджера через `<Outlet context>`. */
 export type MessengerContext = { refreshList: () => void };
 
+
+/** Адрес переписки строки — тот же, куда ведёт сама строка. */
+const rowPath = (row: Row) =>
+  row.kind === 'dm' ? `/messages/${row.item.user.username}` : row.kind === 'chat' ? `/messages/c/${row.item.id}` : `/messages/ch/${row.item.handle}`;
 
 export function Messenger() {
   const { user, refreshBadges } = useSession();
@@ -40,8 +45,11 @@ export function Messenger() {
   const [foundChannels, setFoundChannels] = useState<Channel[]>([]);
   const menuRef = useRef<HTMLDivElement>(null);
   const [rowMenu, setRowMenu] = useState<{ row: Row; x: number; y: number } | null>(null);
+  const [archiveOpen, setArchiveOpen] = useState(false);
   const [folders, setFolders] = useState<ChatFolder[]>([]);
-  const [activeFolder, setActiveFolder] = useState<number | null>(() => readActiveFolder());
+  const [activeFolder, setActiveFolder] = useState<ActiveTab>(() => readActiveFolder());
+  const [readingAll, setReadingAll] = useState(false);
+  const { pathname } = useLocation();
   const [foldersOpen, setFoldersOpen] = useState<{ editId: number | null } | null>(null);
 
   useEffect(() => {
@@ -49,8 +57,9 @@ export function Messenger() {
   }, []);
 
   // Удалили открытую папку — назад во «Все».
-  const current = activeFolder != null ? folders.find((f) => f.id === activeFolder) ?? null : null;
-  function chooseFolder(id: number | null) {
+  const current = typeof activeFolder === 'number' ? folders.find((f) => f.id === activeFolder) ?? null : null;
+  const unreadTab = activeFolder === 'unread';
+  function chooseFolder(id: ActiveTab) {
     setActiveFolder(id);
     writeActiveFolder(id);
   }
@@ -121,11 +130,29 @@ export function Messenger() {
   }, [menuOpen]);
 
   const q = fold(query.trim());
+  // Архив — как в Телеграме: его чаты не видны ни во «Все», ни в папках, а
+  // собраны за строкой «Архив» наверху. Поиск ищет везде.
+  const archived = useMemo(() => items?.filter((r) => r.item.archived) ?? [], [items]);
   const shown = useMemo(() => {
     if (!items) return items;
     if (q) return items.filter((r) => matches(r, q));
-    return current ? items.filter((r) => inFolder(current, folderRow(r))) : items;
-  }, [items, q, current]);
+    if (archiveOpen) return archived;
+    const main = items.filter((r) => !r.item.archived);
+    if (unreadTab) return main.filter((r) => inUnread(folderRow(r), rowPath(r) === pathname));
+    return current ? main.filter((r) => inFolder(current, folderRow(r))) : main;
+  }, [items, q, current, archiveOpen, archived, unreadTab, pathname]);
+
+  async function readAll() {
+    setReadingAll(true);
+    try {
+      await api.readAll();
+      refreshList();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Не получилось');
+    } finally {
+      setReadingAll(false);
+    }
+  }
 
   async function toggleFolder(folder: ChatFolder, row: Row, on: boolean) {
     setRowMenu(null);
@@ -147,9 +174,13 @@ export function Messenger() {
     }
     let cancelled = false;
     const timer = setTimeout(() => {
-      void Promise.allSettled([api.searchUsers(query.trim()), api.searchChannels(query.trim())]).then(([u, c]) => {
+      // Набран номер с «+» — ищем и по нему: написать человеку, зная только телефон.
+      const byPhone = looksLikePhone(query) ? api.findByPhone([query.trim()]) : Promise.resolve({ users: [] });
+      void Promise.allSettled([api.searchUsers(query.trim()), api.searchChannels(query.trim()), byPhone]).then(([u, c, ph]) => {
         if (cancelled) return;
-        setPeople(u.status === 'fulfilled' ? u.value.users : []);
+        const phoneHits = ph.status === 'fulfilled' ? ph.value.users : [];
+        const named = u.status === 'fulfilled' ? u.value.users : [];
+        setPeople([...phoneHits, ...named.filter((x) => !phoneHits.some((h) => h.id === x.id))]);
         setFoundChannels(c.status === 'fulfilled' ? c.value.channels : []);
       });
     }, SEARCH_DEBOUNCE_MS);
@@ -176,7 +207,7 @@ export function Messenger() {
     setRowMenu({ row, x, y });
   }
 
-  async function applyPref(row: Row, change: { pinned?: boolean; muted?: boolean }) {
+  async function applyPref(row: Row, change: { pinned?: boolean; muted?: boolean; archived?: boolean }) {
     setRowMenu(null);
     const target = row.kind === 'dm' ? row.item.user.username : row.kind === 'chat' ? row.item.id : row.item.handle;
     try {
@@ -283,9 +314,24 @@ export function Messenger() {
             />
           </label>
 
-          {folders.length > 0 && !q && (
+          {archiveOpen && !q && (
+            <div className="archive-head">
+              <button className="icon-btn" type="button" aria-label="Назад к чатам" onClick={() => setArchiveOpen(false)}>
+                <Icon name="chevron-left" />
+              </button>
+              <strong>Архив</strong>
+            </div>
+          )}
+
+          {!q && !archiveOpen && items && items.length > 0 && (
             <div className="folder-tabs" role="tablist" aria-label="Папки чатов">
-              <FolderTab label="Все" active={current == null} unread={0} onClick={() => chooseFolder(null)} />
+              <FolderTab label="Все" active={current == null && !unreadTab} unread={0} onClick={() => chooseFolder(null)} />
+              <FolderTab
+                label="Непрочитанные"
+                active={unreadTab}
+                unread={unreadChats(items.filter((r) => !r.item.archived).map(folderRow))}
+                onClick={() => chooseFolder('unread')}
+              />
               {folders.map((f) => (
                 <FolderTab
                   key={f.id}
@@ -320,7 +366,30 @@ export function Messenger() {
               </p>
             ) : (
               <>
-                {current && !q && shown.length === 0 && (
+                {archiveOpen && !q && shown.length === 0 && (
+                  <p className="list-note">
+                    <strong>Архив пуст.</strong>
+                    Уберите сюда чат через его меню — правый клик или долгое нажатие по строке.
+                  </p>
+                )}
+                {unreadTab && !q && !archiveOpen && (
+                  shown.length === 0 ? (
+                    <p className="list-note">
+                      <strong>Всё прочитано.</strong>
+                      Новые сообщения появятся здесь, пока вы их не откроете.
+                    </p>
+                  ) : (
+                    <div className="unread-head">
+                      <span>
+                        {shown.length} {plural(shown.length, 'чат', 'чата', 'чатов')} с непрочитанным
+                      </span>
+                      <button className="btn ghost small" type="button" disabled={readingAll} onClick={() => void readAll()}>
+                        {readingAll ? 'Отмечаю…' : 'Прочитать все'}
+                      </button>
+                    </div>
+                  )
+                )}
+                {current && !q && !archiveOpen && shown.length === 0 && (
                   <p className="list-note">
                     <strong>В папке «{current.title}» пусто.</strong>
                     Добавьте чаты через меню чата — правый клик или долгое нажатие по строке во «Все».
@@ -330,6 +399,11 @@ export function Messenger() {
                   <p className="list-note">Ничего не нашлось.</p>
                 )}
                 <ul className="dialogs">
+                  {!q && !archiveOpen && current == null && !unreadTab && archived.length > 0 && (
+                    <li>
+                      <ArchiveRow rows={archived} onOpen={() => setArchiveOpen(true)} />
+                    </li>
+                  )}
                   {shown.map((row) => (
                     <li
                       key={row.key}
@@ -422,6 +496,7 @@ export function Messenger() {
           onClose={() => setRowMenu(null)}
           onPin={(pinned) => void applyPref(rowMenu.row, { pinned })}
           onMute={(muted) => void applyPref(rowMenu.row, { muted })}
+          onArchive={(archived) => void applyPref(rowMenu.row, { archived })}
           folders={folders.map((f) => ({ folder: f, inside: inFolder(f, folderRow(rowMenu.row)) }))}
           onFolder={(folder, on) => void toggleFolder(folder, rowMenu.row, on)}
         />
@@ -473,5 +548,35 @@ export function MessengerEmpty() {
       <Icon name="message" size={40} />
       <p>Выберите чат слева или найдите человека или канал через поиск.</p>
     </div>
+  );
+}
+
+/**
+ * Строка «Архив» наверху списка: кто там (первые имена) и сколько в нём
+ * непрочитанного. Непрочитанное в архиве — только у приглушённых чатов
+ * (остальные с новым сообщением из архива выходят), поэтому счётчик серый.
+ */
+function ArchiveRow({ rows, onOpen }: { rows: Row[]; onOpen: () => void }) {
+  const unread = rows.reduce((sum, r) => sum + (r.item.unread > 0 ? 1 : 0), 0);
+  return (
+    <button className="dialog archive-entry" type="button" onClick={onOpen}>
+      <span className="archive-avatar" aria-hidden="true">
+        <Icon name="archive" />
+      </span>
+      <span className="dialog-body">
+        <span className="dialog-head">
+          <span className="dialog-name">Архив</span>
+        </span>
+        <span className="dialog-foot">
+          <span className="dialog-last">{rows.slice(0, 3).map((r) => r.name).join(', ')}</span>
+          {unread > 0 && (
+            <span className="badge muted">
+              {unread}
+              <span className="sr-only"> с непрочитанным</span>
+            </span>
+          )}
+        </span>
+      </span>
+    </button>
   );
 }

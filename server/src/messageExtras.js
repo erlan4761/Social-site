@@ -3,6 +3,7 @@ import { db } from './db.js';
 import { blockPairSql } from './blocks.js';
 import { copyUpload, deleteUpload, fileName, storeUpload } from './media.js';
 import { HttpError, bad, str } from './validate.js';
+import { plainText } from './markup.js';
 
 /**
  * Действия с сообщениями, общие для личной переписки и групповых чатов:
@@ -119,7 +120,37 @@ export const extraFields = (row) => ({
       : null,
   replyToId: row.reply_to_id ?? null,
   sticker: row.sticker ?? null,
+  albumId: row.album_id ?? null,
 });
+
+/* ─ Альбомы ──────────────────────────────────────────────────────────────
+ * Несколько фото и видео одним махом — как media group в Телеграме: каждое —
+ * отдельное сообщение (своя реакция, своё удаление, своя пересылка), а общий
+ * album_id склеивает их в одну сетку на экране. Код альбома придумывает
+ * клиент; сервер следит, чтобы в чужой альбом — другого автора или другой
+ * переписки — ничего нельзя было подклеить, и чтобы в нём было не больше
+ * десяти снимков.
+ *
+ * Пересылка альбома целиком — те же N пересылок с новым общим кодом (`album`
+ * рядом с `forward`): у получателя снимки снова складываются в сетку, а
+ * правила — «только фото и видео», «не в чужой», «не больше десяти» — те же.
+ */
+export const ALBUM_MAX = 10;
+const ALBUM_RE = /^[A-Za-z0-9_-]{8,40}$/;
+
+export function readAlbum(raw) {
+  if (raw == null || raw === '') return null;
+  if (typeof raw !== 'string' || !ALBUM_RE.test(raw)) throw bad('Некорректный код альбома');
+  return raw;
+}
+
+/** `rows` — сообщения с этим album_id, `mine` — «то же автор и та же переписка». */
+export function checkAlbum(album, attachment, rows, mine) {
+  if (!album) return;
+  if (!attachment || !['image', 'video'].includes(attachment.kind)) throw bad('В альбоме — только фото и видео');
+  if (!rows.every(mine)) throw bad('Альбом не найден');
+  if (rows.length >= ALBUM_MAX) throw bad(`В альбоме не больше ${ALBUM_MAX} фото и видео`);
+}
 
 /** Колонки и JOIN источника пересылки для выборки с `extraFields`. */
 export const FWD_COLUMNS =
@@ -181,9 +212,25 @@ export function readSticker(raw) {
   return raw;
 }
 
-/** Что показать вместо сообщения там, где его самого не видно: цитата, поиск, закреплённое. */
+/** Что показать вместо сообщения там, где его самого не видно: цитата, поиск,
+ *  закреплённое, пуш. Текст — без знаков разметки, спойлер — заглушкой. */
 export const contentLabel = (row) =>
-  row.body || (row.sticker ? 'Стикер' : attachmentLabel(row.attach_kind, row.attach_name));
+  (row.body ? plainText(row.body) : '') || (row.call ? callLabel(row.call) : row.sticker ? 'Стикер' : attachmentLabel(row.attach_kind, row.attach_name));
+
+/** Запись о звонке словами — без стороны: для пуша и превью, где она и так ясна. */
+export function callLabel(raw) {
+  let call;
+  try {
+    call = typeof raw === 'string' ? JSON.parse(raw) : raw;
+  } catch {
+    return 'Звонок';
+  }
+  const kind = call?.video ? 'видеозвонок' : 'звонок';
+  if (call?.outcome === 'missed') return `Пропущенный ${kind}`;
+  if (call?.outcome === 'declined') return `Отклонённый ${kind}`;
+  const s = call?.duration ?? 0;
+  return `${call?.video ? 'Видеозвонок' : 'Звонок'} · ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
 
 /** Подпись вложения там, где его самого не видно: цитата, превью в списке. */
 export function attachmentLabel(kind, name) {
@@ -317,6 +364,9 @@ export const searchResult = (row, author = null) => ({
 
 /* ─ Проверки ввода ─────────────────────────────────────────────────────── */
 
+/** «Без звука» — из JSON (`true`) или из multipart (`'1'`, `'true'`). */
+export const isSilent = (value) => value === true || value === '1' || value === 'true';
+
 /** `replyTo` из тела запроса: число или отсутствие. Есть ли такое сообщение
  *  в этой переписке, проверяет роутер — только он знает её границы. */
 export function replyIdOf(value) {
@@ -364,7 +414,7 @@ export function forwardSource(input, viewerId) {
 
   const sql = {
     dm: `
-      SELECT m.body, m.sticker, m.from_id AS author, m.fwd_user_id, m.fwd_channel_id, ${ATTACH_COLUMNS} FROM messages m
+      SELECT m.body, m.sticker, m.call, m.from_id AS author, m.fwd_user_id, m.fwd_channel_id, ${ATTACH_COLUMNS} FROM messages m
       WHERE m.id = :id AND (m.from_id = :viewerId OR m.to_id = :viewerId)`,
     chat: `
       SELECT m.body, m.sticker, m.author_id AS author, m.fwd_user_id, m.fwd_channel_id, ${ATTACH_COLUMNS} FROM chat_messages m
@@ -380,6 +430,7 @@ export function forwardSource(input, viewerId) {
   // смотрящий не нужен: канал открыт всем, кто вошёл.
   const row = db.prepare(sql).get(input.from === 'channel' ? { id } : { id, viewerId });
   if (!row) throw new HttpError(404, 'Сообщение для пересылки не найдено');
+  if (row.call) throw bad('Запись о звонке переслать нельзя');
   if (POLL_OF[input.from] && db.prepare(POLL_OF[input.from]).get(id)) throw bad('Опрос переслать нельзя');
 
   const fromChannel = row.fwd_channel_id != null;

@@ -5,11 +5,13 @@ import { blockPairSql, isBlockedPair } from '../blocks.js';
 import { publicUrl } from '../media.js';
 import {
   ATTACH_COLUMNS, ATTACH_INSERT_COLUMNS, assertEditable, attachmentOf, attachmentUpload, attachmentValues,
-  dropAttachment, emojiOf, reactionsFor, readAttachment, searchQuery, searchResult, searchRows,
+  checkAlbum, dropAttachment, emojiOf, reactionsFor, readAlbum, readAttachment, searchQuery, searchResult, searchRows,
 } from '../messageExtras.js';
-import { dropPrefs, prefFor, prefsOf } from '../prefs.js';
+import { dropPrefs, inArchive, prefFor, prefsOf } from '../prefs.js';
+import { clearDraft, draftsOf, dropDrafts } from '../drafts.js';
 import { createPoll, hasPoll, readPoll, withPolls } from '../polls.js';
-import { pin, pinnedPreview, unpin, unpinIfPinned } from '../pins.js';
+import { expiryFor, readAutoDelete } from '../autoDelete.js';
+import { pin, pinsPayload, unpin, unpinIfPinned } from '../pins.js';
 import * as v from '../validate.js';
 
 export const router = Router();
@@ -89,11 +91,12 @@ function serializeChannel(c, viewerId) {
     iAmOwner: c.owner_id === viewerId,
     subscribed: Boolean(subscription(c.id, viewerId)),
     subscriberCount: subscriberCount(c.id),
+    autoDelete: c.auto_delete ?? 0,
   };
 }
 
 const POST_SELECT = `
-  SELECT m.id, m.channel_id, m.body, m.created_at, m.edited_at, ${ATTACH_COLUMNS},
+  SELECT m.id, m.channel_id, m.body, m.created_at, m.edited_at, m.expires_at, m.album_id, ${ATTACH_COLUMNS},
          (SELECT COUNT(*) FROM channel_post_views pv WHERE pv.post_id = m.id) AS views,
          (SELECT COUNT(*) FROM channel_comments cc
           WHERE cc.post_id = m.id AND ${blockPairSql('cc.author_id')}) AS comment_count
@@ -119,6 +122,8 @@ function serializePosts(rows, viewerId) {
     commentCount: row.comment_count,
     attachment: attachmentOf('channel', row),
     reactions: reactions.get(row.id) ?? [],
+    expiresAt: row.expires_at ?? null,
+    albumId: row.album_id ?? null,
   })), viewerId, (post) => ownerOf(post.channelId));
 }
 
@@ -131,10 +136,6 @@ function channelPost(channelId, rawId, viewerId) {
 
 const onePost = (row, viewerId) => serializePosts([row], viewerId)[0];
 
-/** Непрочитанные публикации — по ватерлинии, как в групповых чатах. */
-const unreadIn = (channelId, lastReadId) =>
-  db.prepare('SELECT COUNT(*) AS c FROM channel_posts WHERE channel_id = ? AND id > ?').get(channelId, lastReadId).c;
-
 /** Файлы вложений канала: каскад удаляет строки, а файлы на диске — нет. */
 const channelAttachments = (channelId) =>
   db.prepare('SELECT attach_path FROM channel_posts WHERE channel_id = ? AND attach_path IS NOT NULL')
@@ -145,23 +146,50 @@ const channelAttachments = (channelId) =>
 /** Мои подписки: последняя публикация, непрочитанное — для списка чатов. */
 router.get('/', (req, res) => {
   const me = req.user.id;
+  // Как у списка групп: счётчики, автор и id последней публикации — одним
+  // запросом на весь список, а не по пять на канал.
   const rows = db.prepare(`
-    SELECT c.*, s.last_read_id FROM channels c
-    JOIN channel_subscribers s ON s.channel_id = c.id AND s.user_id = ?
-  `).all(me);
+    SELECT c.*, s.last_read_id,
+      o.username AS owner_username, o.display_name AS owner_display_name, o.avatar_path AS owner_avatar_path,
+      (SELECT COUNT(*) FROM channel_subscribers x WHERE x.channel_id = c.id) AS subscriber_count,
+      (SELECT MAX(p.id) FROM channel_posts p WHERE p.channel_id = c.id) AS last_id,
+      (SELECT COUNT(*) FROM channel_posts p WHERE p.channel_id = c.id AND p.id > s.last_read_id) AS unread_count
+    FROM channels c
+    JOIN channel_subscribers s ON s.channel_id = c.id AND s.user_id = :viewerId
+    LEFT JOIN users o ON o.id = c.owner_id
+  `).all({ viewerId: me });
+
+  const lastIds = rows.map((r) => r.last_id).filter((id) => id != null);
+  const lastPosts = lastIds.length
+    ? serializePosts(db.prepare(`${POST_SELECT} WHERE m.id IN (SELECT value FROM json_each(:ids))`)
+      .all({ ids: JSON.stringify(lastIds), viewerId: me }), me)
+    : [];
+  const lastById = new Map(lastPosts.map((p) => [p.id, p]));
 
   const prefs = prefsOf(me, 'channel');
+  const drafts = draftsOf(me, 'channel');
   const channels = rows.map((c) => {
     const pref = prefFor(prefs, c.id);
-    const last = db.prepare(`${POST_SELECT} WHERE m.channel_id = :channelId ORDER BY m.id DESC LIMIT 1`)
-      .get({ channelId: c.id, viewerId: me });
     return {
-      ...serializeChannel(c, me),
+      id: c.id,
+      handle: c.handle,
+      title: c.title,
+      description: c.description,
+      createdAt: c.created_at,
+      owner: c.owner_username
+        ? { id: c.owner_id, username: c.owner_username, displayName: c.owner_display_name, avatarUrl: publicUrl('avatar', c.owner_avatar_path) }
+        : null,
+      iAmOwner: c.owner_id === me,
+      subscribed: true,
+      subscriberCount: c.subscriber_count,
+      autoDelete: c.auto_delete ?? 0,
       // Своё — не «непрочитанное»: владелец свои публикации и так видел.
-      unread: c.owner_id === me ? 0 : unreadIn(c.id, c.last_read_id),
-      lastPost: last ? onePost(last, me) : null,
+      unread: c.owner_id === me ? 0 : c.unread_count,
+      lastPost: lastById.get(c.last_id) ?? null,
       pinnedAt: pref.pinnedAt,
       muted: pref.muted,
+      archived: inArchive(pref, lastById.get(c.last_id)?.createdAt),
+      draft: drafts.get(c.id) ?? null,
     };
   });
   channels.sort((a, b) =>
@@ -232,7 +260,8 @@ router.patch('/:handle', (req, res, next) => {
       ? channel.description
       : v.str(req.body.description, 'описание', { max: MAX_DESCRIPTION });
 
-    db.prepare('UPDATE channels SET title = ?, description = ? WHERE id = ?').run(title, description, channel.id);
+    const autoDelete = readAutoDelete(req.body?.autoDelete) ?? channel.auto_delete ?? 0;
+    db.prepare('UPDATE channels SET title = ?, description = ?, auto_delete = ? WHERE id = ?').run(title, description, autoDelete, channel.id);
     res.json({ channel: serializeChannel(findChannel(channel.handle), req.user.id) });
   } catch (err) {
     next(err);
@@ -249,6 +278,7 @@ router.delete('/:handle', (req, res) => {
   unpin('channel', channel.id);
   files.forEach(dropAttachment);
   dropPrefs({ kind: 'channel', targetId: channel.id });
+  dropDrafts('channel', channel.id);
   res.json({ ok: true });
 });
 
@@ -286,14 +316,25 @@ router.put('/:handle/posts/:id/pin', (req, res) => {
   const post = channelPost(channel.id, req.params.id, req.user.id);
   if (!post) return res.status(404).json({ error: POST_NOT_FOUND });
   pin('channel', channel.id, post.id, req.user.id);
-  res.json({ pinned: pinnedPreview('channel', channel.id, (id) => channelPost(channel.id, id, req.user.id)) });
+  res.json(pinsPayload('channel', channel.id, (id) => channelPost(channel.id, id, req.user.id)));
 });
 
+/** Открепить все публикации канала. */
 router.delete('/:handle/pin', (req, res) => {
   const channel = channelOr404(req, res);
   if (!channel || !ownerOr403(channel, req, res)) return;
   unpin('channel', channel.id);
-  res.json({ ok: true });
+  res.json({ ok: true, pinned: null, pins: [] });
+});
+
+/** Открепить одну публикацию. */
+router.delete('/:handle/posts/:id/pin', (req, res) => {
+  const channel = channelOr404(req, res);
+  if (!channel || !ownerOr403(channel, req, res)) return;
+  const id = intParam(req.params.id);
+  if (!id) return res.status(404).json({ error: POST_NOT_FOUND });
+  unpin('channel', channel.id, id);
+  res.json(pinsPayload('channel', channel.id, (x) => channelPost(channel.id, x, req.user.id)));
 });
 
 /** Поиск по публикациям канала. */
@@ -351,11 +392,15 @@ router.get('/:handle/posts', (req, res) => {
     channel: serializeChannel(channel, me),
     posts: serializePosts(page, me).reverse(),
     nextCursor: hasMore ? page.at(-1).id : null,
-    pinned: pinnedPreview('channel', channel.id, (id) => channelPost(channel.id, id, me)),
+    ...pinsPayload('channel', channel.id, (id) => channelPost(channel.id, id, me)),
   });
 });
 
-/** Публикация: текст до 4000 символов и/или одно вложение — multipart, как в переписке. */
+/**
+ * Публикация: текст до 4000 символов и/или одно вложение — multipart, как в
+ * переписке. Альбом — те же правила, что в переписке: несколько публикаций с
+ * общим `album`, только фото и видео, не больше десяти, только в этом канале.
+ */
 router.post('/:handle/posts', attachmentUpload.single('file'), async (req, res, next) => {
   let attachment = null;
   try {
@@ -364,15 +409,21 @@ router.post('/:handle/posts', attachmentUpload.single('file'), async (req, res, 
 
     const poll = req.file || req.body?.poll == null ? null : readPoll(req.body.poll);
     const body = poll ? poll.question : v.str(req.body?.body ?? '', 'публикация', { min: req.file ? 0 : 1, max: MAX_POST });
+    const album = req.file ? readAlbum(req.body?.album) : null;
     attachment = await readAttachment(req.file, req.body);
+    if (album) {
+      const rows = db.prepare('SELECT channel_id FROM channel_posts WHERE album_id = ?').all(album);
+      checkAlbum(album, attachment, rows, (r) => r.channel_id === channel.id);
+    }
 
     const info = db.prepare(`
-      INSERT INTO channel_posts (channel_id, author_id, body, created_at, ${ATTACH_INSERT_COLUMNS})
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(channel.id, req.user.id, body, nowIso(), ...attachmentValues(attachment));
+      INSERT INTO channel_posts (channel_id, author_id, body, created_at, expires_at, album_id, ${ATTACH_INSERT_COLUMNS})
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(channel.id, req.user.id, body, nowIso(), expiryFor('channel', channel.id), album, ...attachmentValues(attachment));
 
     const id = Number(info.lastInsertRowid);
     if (poll) createPoll('channel', id, poll);
+    else clearDraft(req.user.id, 'channel', channel.id);
     // Автор свою публикацию видел — она не «непрочитанная» для него самого.
     db.prepare('UPDATE channel_subscribers SET last_read_id = ? WHERE channel_id = ? AND user_id = ?')
       .run(id, channel.id, req.user.id);

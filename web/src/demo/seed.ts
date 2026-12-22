@@ -1,6 +1,6 @@
 import { type Attachment, type Media, type NotificationKind } from '../api';
 import { type DbUser, type DbPost, type DbComment, type DbChannel, type DbChannelPost, type DbMessage, type DbChat, NO_EXTRAS, type DbChatMessage, type DbPoll, db, typingUntil, id, ago, days } from './store';
-import { gradient, hummedVoice, paintedVideoNote } from './media';
+import { gradient, hummedVoice, paintedVideoNote, scene, type Scene } from './media';
 import { openSession } from './model/account';
 
 /** Засев витрины: люди, записи, переписки, группа, каналы — состояние на момент открытия. */
@@ -15,6 +15,11 @@ export function seed() {
   db.resets = [];
   db.notifications = [];
   db.blocks = [];
+  db.followRequests = [];
+  db.scheduledPosts = [];
+  db.postViews = [];
+  db.postDrafts = [];
+  db.tagFollows = [];
   db.bookmarks = [];
   db.reports = [];
   db.chats = [];
@@ -32,10 +37,15 @@ export function seed() {
   db.channelViews = [];
   db.postReactions = [];
   db.prefs = [];
+  db.drafts = [];
   db.pins = [];
   db.folders = [];
   db.sessions = [];
   db.currentSession = null;
+  db.phoneCodes = [];
+  db.phoneTickets = [];
+  db.usernameHolds = [];
+  db.dmSettings = [];
   db.channelComments = [];
   typingUntil.clear();
   db.nextId = 1;
@@ -51,14 +61,29 @@ export function seed() {
   };
 
   const demo = make('demo', 'Ерлан', 'Собираю портфолио и пишу о том, что строю.', gradient('#0e7863', '#8265ba', 256, 256));
+  // Старый аккаунт с привязанным номером: в витрине можно войти и по логину,
+  // и по номеру — вторым шагом тогда спросят пароль.
+  demo.phone = '+996555000001';
   const marina = make('marina', 'Марина Штольц', 'Читаю больше, чем успеваю обдумывать.', gradient('#8265ba', '#3b7a9c', 256, 256));
   const oleg = make('oleg_k', 'Олег Кузьмин', 'Чиню станки старше себя.', gradient('#ad5f34', '#488048', 256, 256));
   const nina = make('nina', 'Нина Барто', 'Поля, плёнка, проявка на кухне.', null);
+  const aigul = make('aigul', 'Айгуль Сатарова', 'Хожу в горы по выходным, остальное время о них рассказываю.', gradient('#4d8fc4', '#4d7a5a', 256, 256));
+  const timur = make('timur_b', 'Тимур Беков', 'Басист. Записываю демо быстрее, чем придумываю названия.', gradient('#2a2a5c', '#b8617a', 256, 256));
+
+  // Номера для поиска по телефону: Марину находят все, а номер её видят
+  // только те, на кого она подписана; Олега по номеру находят его подписки.
+  marina.phone = '+996555000002';
+  marina.phoneFind = 'all';
+  marina.phoneShow = 'follows';
+  oleg.phone = '+996555000003';
+  oleg.phoneFind = 'follows';
 
   // Три разных «в сети», чтобы в витрине было видно все подписи сразу.
   marina.alwaysOnline = true;
   oleg.lastSeenAt = ago(25);
   nina.lastSeenAt = ago(days(1) + 180);
+  aigul.lastSeenAt = ago(8);
+  timur.lastSeenAt = ago(300);
 
   const post = (author: DbUser, body: string, minutes: number, media: Media | null = null) => {
     const p: DbPost = { id: id(), authorId: author.id, body, createdAt: ago(minutes), media };
@@ -83,20 +108,45 @@ export function seed() {
   post(oleg, 'Станок гудит на полтона ниже, чем месяц назад. Подшипник ещё держит, но уже разговаривает.', days(33));
   post(marina, 'Выписала за месяц двенадцать цитат и ни одной не вспомнила в разговоре. Кажется, выписывать — это способ не запоминать.', days(29));
 
-  const p1 = post(marina, 'Перечитала «Хазарский словарь» и поняла, что читала его неправильно оба предыдущих раза. Это не роман, а инструкция по чтению самого себя.', 12);
-  const p2 = post(oleg, 'Сегодня в мастерской починил станок 1969 года. Инструкция к нему на четырёх языках, и ни один из них уже не звучит так, как звучал тогда.', 48);
-  const p3 = post(nina, 'Вечер на набережной. Небо переходило из тёплого в холодное минут за десять — не успел дойти до моста.', 120, {
-    url: gradient('#e08a4a', '#2c4a7c'),
-    type: 'image',
-    mime: 'image/svg+xml',
-    name: 'zakat.png',
-  });
-  const p4 = post(demo, 'Поднял свою соцсеть с нуля: профили, лента, лайки, комментарии, подписки, медиа и личные сообщения. Внутри — Express и SQLite без единой нативной зависимости.', 200);
+  const photo = (kind: Scene, name: string): Media => ({ url: scene(kind), type: 'image', mime: 'image/svg+xml', name });
+  // Последние две недели — тоже от старых к свежим.
+  const r1 = post(aigul, 'Поднялась к озеру за один день. Ветер такой, что палатка ставила себя сама — в основном не туда. #горы', days(13), photo('lake', 'ozero.svg'));
+  const r2 = post(timur, 'Песня готова, осталось придумать слова, мелодию и припев. #музыка', days(9));
+  const r3 = post(marina, 'Собрала стопку на зиму: четыре книги, из них две — чтобы не читать остальные две. #книги', days(6), photo('desk', 'stopka.svg'));
+  const r4 = post(oleg, 'Правило мастерской: если после сборки осталась лишняя деталь, значит, раньше их было две лишних.', days(4));
+  const r5 = post(timur, 'Возвращался с репетиции пешком через весь город. Лучшая басовая линия за год — это трансформатор во дворе на углу. #музыка #город', days(2), photo('city', 'noch.svg'));
+  const r6 = post(aigul, 'Первый снег на перевале. Собираю небольшую компанию на субботу: выход в семь утра, маршрут простой, термос обязателен. #горы', days(1), photo('mountains', 'pereval.svg'));
+  const r7 = post(aigul, 'Что взять: шапку, перчатки, перекус и вторую пару носков. Вторая пара носков решает всё.', days(1) - 6);
+  r7.continuesId = r6.id;
 
-  db.likes.push({ userId: demo.id, postId: p1.id }, { userId: oleg.id, postId: p1.id }, { userId: nina.id, postId: p1.id });
-  db.likes.push({ userId: marina.id, postId: p2.id });
-  db.likes.push({ userId: demo.id, postId: p3.id }, { userId: marina.id, postId: p3.id });
-  db.likes.push({ userId: marina.id, postId: p4.id });
+  const p4 = post(demo, 'Поднял свою соцсеть с нуля: профили, лента, лайки, комментарии, подписки, медиа и личные сообщения. Назвал Duet.', 200);
+  const p3 = post(nina, 'Вечер на набережной. Небо переходило из тёплого в холодное минут за десять — не успела дойти до моста. #город #плёнка', 120, photo('embankment', 'zakat.svg'));
+  const quote = post(timur, 'Вот под это небо и нужна была та самая песня без слов.', 95);
+  quote.quoteOf = p3.id;
+  const p2 = post(oleg, 'Сегодня в мастерской починил станок 1969 года. Инструкция к нему на четырёх языках, и ни один из них уже не звучит так, как звучал тогда.', 48);
+  const p1 = post(marina, 'Перечитала «Хазарский словарь» и поняла, что читала его неправильно оба предыдущих раза. Это не роман, а инструкция по чтению самого себя. #книги', 12);
+
+  const like = (target: DbPost, ...who: DbUser[]) => who.forEach((u) => db.likes.push({ userId: u.id, postId: target.id }));
+  like(p1, demo, oleg, nina);
+  like(p2, marina, timur);
+  like(p3, demo, marina, aigul, timur);
+  like(p4, marina, aigul);
+  like(quote, nina);
+  like(r1, demo, nina, marina);
+  like(r2, oleg, demo);
+  like(r3, nina, aigul);
+  like(r4, demo, marina, timur, nina);
+  like(r5, aigul, nina);
+  like(r6, demo, marina, nina, oleg);
+  // Кто поставил отметку, тот запись и видел — просмотров не меньше отметок.
+  const seen = (target: DbPost, ...who: DbUser[]) =>
+    who.forEach((u) => u.id !== target.authorId && db.postViews.push({ postId: target.id, userId: u.id, createdAt: target.createdAt }));
+  for (const p of [r1, r2, r3, r4, r5, r6]) seen(p, demo, marina, oleg, nina, aigul, timur);
+  seen(p1, demo, oleg, nina);
+  seen(p2, marina, timur);
+  seen(p3, demo, marina, aigul, timur, oleg);
+  seen(p4, marina, aigul, oleg, nina);
+  seen(quote, nina, demo);
   db.likes.push({ userId: demo.id, postId: op1.id }, { userId: marina.id, postId: op6.id });
 
   // Закладки витрины: сохранены в этом порядке, значит наверху списка будет
@@ -117,6 +167,8 @@ export function seed() {
   answer(p1, oleg, 'А какое издание? Мне попадалось только женское.', 10);
   answer(p1, marina, 'Мужское. Разница в одном абзаце, но он переворачивает финал.', 8);
   answer(p3, marina, 'Плёнка? Цвет совсем не цифровой.', 100);
+  answer(r6, marina, 'Я с вами. Термос большой, на троих хватит.', days(1) - 40);
+  answer(r6, oleg, 'А снегоступы пригодятся?', days(1) - 55);
   const c4 = answer(p4, oleg, 'Сколько ушло на первую версию? И почему без ORM — принципиально или просто не понадобилась?', 39);
 
   db.follows.push(
@@ -124,6 +176,11 @@ export function seed() {
     { followerId: demo.id, followeeId: nina.id },
     { followerId: marina.id, followeeId: demo.id },
     { followerId: oleg.id, followeeId: marina.id },
+    { followerId: aigul.id, followeeId: nina.id },
+    { followerId: nina.id, followeeId: aigul.id },
+    { followerId: marina.id, followeeId: aigul.id },
+    { followerId: timur.id, followeeId: nina.id },
+    { followerId: aigul.id, followeeId: demo.id },
   );
 
   const dm = (from: DbUser, to: DbUser, body: string, minutes: number, read = true, replyTo: DbMessage | null = null) => {
@@ -155,6 +212,9 @@ export function seed() {
     else db.messages = db.messages.filter((m) => m.id !== note.id);
   });
   db.dmReactions.push({ messageId: weekend.id, userId: marina.id, emoji: '❤️', createdAt: ago(82) });
+  // Записи о звонках — звонков в витрине нет, но как они выглядят, видно.
+  dm(demo, oleg, '', 60).call = { video: false, outcome: 'ended', duration: 192 };
+  dm(oleg, demo, '', 45).call = { video: true, outcome: 'missed', duration: null };
   dm(oleg, demo, 'Привет! Нашёл тот станок с фотографии — расскажу при встрече.', 30, false);
   dm(oleg, demo, 'И ещё: у тебя тот аккорд из поста — это Am7?', 25, false);
 
@@ -215,25 +275,26 @@ export function seed() {
     kind: NotificationKind,
     minutes: number,
     read: boolean,
-    refs: { postId?: number; commentId?: number; chatId?: number; messageId?: number } = {},
+    refs: { postId?: number; commentId?: number; chatId?: number; messageId?: number; device?: string } = {},
   ) => {
     db.notifications.push({
       id: id(), userId: demo.id, actorId: actor.id, kind,
       postId: refs.postId ?? null, commentId: refs.commentId ?? null, chatId: refs.chatId ?? null,
-      messageId: refs.messageId ?? null,
+      messageId: refs.messageId ?? null, device: refs.device ?? null,
       createdAt: ago(minutes), readAt: read ? ago(minutes - 1) : null,
     });
   };
 
   // Четыре вида событий и три непрочитанных — ровно то состояние, которое
   // описывают счётчики в сайдбаре витрины: 2 письма, 1 чат, 3 события.
+  event(demo, 'new_login', 60 * 26, true, { device: 'Safari, iPhone' });
   event(marina, 'like', 190, true, { postId: p4.id });
   event(marina, 'mention', 59, false, { chatId: room.id, messageId: last.id });
   event(oleg, 'comment', 39, false, { postId: p4.id, commentId: c4.id });
   event(oleg, 'message', 25, false);
 
   // Каналы. Канал Нины — чужой, на него подписан смотрящий, и последняя
-  // публикация у него не прочитана. «Хроника изнутри» — свой: в нём витрина
+  // публикация у него не прочитана. «Duet изнутри» — свой: в нём витрина
   // даёт опубликовать самому.
   const channel = (owner: DbUser, handle: string, title: string, description: string, minutes: number) => {
     const c: DbChannel = { id: id(), handle, title, description, ownerId: owner.id, createdAt: ago(minutes) };
@@ -274,7 +335,7 @@ export function seed() {
     { id: id(), postId: n1.id, authorId: nina.id, body: 'Родинал, 1+50 — он прощает почти всё.', createdAt: ago(days(19) - 30) },
   );
 
-  const dev = channel(demo, 'chronika_dev', 'Хроника изнутри', 'Как устроен этот сайт: решения, ошибки и то, что пришлось переделывать.', days(10));
+  const dev = channel(demo, 'duet_dev', 'Duet изнутри', 'Как устроен этот сайт: решения, ошибки и то, что пришлось переделывать.', days(10));
   db.pins.push({ kind: 'channel', scope: String(notes.id), messageId: n1.id });
   db.folders.push(
     { id: id(), userId: demo.id, title: 'Личное', types: ['dm'], include: [], exclude: [], excludeMuted: false, excludeRead: false },
@@ -284,7 +345,7 @@ export function seed() {
       exclude: [], excludeMuted: false, excludeRead: false,
     },
   );
-  const d1 = publish(dev, 'Здесь пишу о том, как устроена «Хроника» изнутри. Первое: сообщения ходят опросом раз в три секунды, без WebSocket, — и этого хватает.', days(9));
+  const d1 = publish(dev, 'Здесь пишу о том, как устроен Duet изнутри. Первое: новые сообщения сервер присылает сам, одним открытым соединением, — страницу обновлять не нужно.', days(9));
   db.channelSubs.find((s) => s.channelId === dev.id && s.userId === demo.id)!.lastReadId = d1.id;
   sub(dev, marina, d1.id);
   sub(dev, oleg, d1.id);
@@ -307,14 +368,24 @@ export function seed() {
   });
 
   // «Избранное»: заметка себе и пересланная реплика Марины.
+  dm(demo, demo, 'Исходники Duet: https://github.com/erlan4761/Social-site', days(3));
   dm(demo, demo, 'Список на субботу: две плёнки Kodak Gold 200, фиксаж, забрать сканы с Литейной.', days(2));
   const kept = dm(demo, demo, 'Второй там и был весь смысл. Они его специально спрятали за лестницей.', 85);
   kept.fwdUserId = marina.id;
 
   db.sessions.push(
-    { id: id(), userId: demo.id, createdAt: ago(days(20)), userAgent: 'Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0' },
-    { id: id(), userId: demo.id, createdAt: ago(days(4)), userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1' },
+    { id: id(), userId: demo.id, createdAt: ago(days(20)), lastUsedAt: ago(days(10)), userAgent: 'Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0' },
+    { id: id(), userId: demo.id, createdAt: ago(days(4)), lastUsedAt: ago(120), userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1' },
   );
+  // Смотрящий витрины — модератор: в «Жалобах» лежат две жалобы на снимок Нины.
+  demo.moderator = true;
+  db.reports.push(
+    { reporterId: marina.id, targetType: 'post', targetId: op1.id, reason: 'other', note: 'Кажется, это чужой снимок', createdAt: ago(300) },
+    { reporterId: oleg.id, targetType: 'post', targetId: op1.id, reason: 'other', note: '', createdAt: ago(120) },
+  );
+
+  // Недописанный ответ Олегу — в списке чатов видно «Черновик: …».
+  db.drafts.push({ userId: demo.id, kind: 'dm', targetId: oleg.id, body: 'Да, Am7 — а станок какого года?', updatedAt: ago(20) });
   openSession(demo.id);
 
   db.meId = demo.id;

@@ -9,6 +9,7 @@ import {
 } from 'react';
 import type { ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { CallProvider } from '../calls';
 import { Link, NavLink, Outlet, useMatch, useNavigate } from 'react-router-dom';
 import { Icon, type IconName } from './Icon';
 import { Monogram } from './Monogram';
@@ -197,6 +198,12 @@ function UserMenu({ withTheme, variant }: { withTheme: boolean; variant: 'card' 
             <Icon name="settings" />
             Настройки
           </Link>
+          {user.moderator && (
+            <Link className="usermenu-row" role="menuitem" to="/moderation" onClick={() => setOpen(false)}>
+              <Icon name="flag" />
+              Жалобы
+            </Link>
+          )}
 
           {withTheme && (
             <div className="usermenu-theme">
@@ -226,6 +233,14 @@ function UserMenu({ withTheme, variant }: { withTheme: boolean; variant: 'card' 
 
 /* ─ Оболочка ──────────────────────────────────────────────────────────── */
 export function Shell() {
+  return (
+    <CallProvider>
+      <ShellLayout />
+    </CallProvider>
+  );
+}
+
+function ShellLayout() {
   const { user, unreadTotal, notifUnread } = useSession();
   const wide = useMedia(WIDE);
   const phone = useMedia(PHONE);
@@ -258,6 +273,9 @@ export function Shell() {
   if (user) {
     items.push({ to: `/u/${user.username}`, label: 'Мой профиль', short: 'Профиль', icon: 'user' });
   }
+  // Жалобы — только модераторам; на телефоне пункт не помещается в таб-бар
+  // и живёт в меню пользователя вместе с настройками.
+  if (user?.moderator && !phone) items.push({ to: '/moderation', label: 'Жалобы', icon: 'flag' });
 
   return (
     <>
@@ -270,7 +288,7 @@ export function Shell() {
         {!wide && !fullscreenChat && (
           <header className="topbar">
             <Link className="wordmark" to="/">
-              хроника
+              duet
             </Link>
             <div className="topbar-search">
               <SearchBox />
@@ -285,7 +303,7 @@ export function Shell() {
             {wide && (
               <>
                 <Link className="wordmark" to="/">
-                  хроника
+                  duet
                 </Link>
                 <div className="search-slot">
                   <SearchBox />
@@ -387,7 +405,7 @@ export function Shell() {
             <div className="aside-slot" ref={setAsideSlot} />
 
             <p className="aside-foot">
-              «Хроника» — спокойный дневник.{' '}
+              Duet — социальная сеть и мессенджер.{' '}
               <a href={REPO} target="_blank" rel="noreferrer">
                 Исходный код
               </a>

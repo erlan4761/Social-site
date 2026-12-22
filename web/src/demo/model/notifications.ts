@@ -2,6 +2,7 @@ import { type Notification as NotificationItem, type NotificationKind, type Pref
 import { type DbNotification, db, id } from '../store';
 import { byId, author, blockedPair } from './people';
 import { membersOf, memberRow } from './chats';
+import { deviceName } from '../../device';
 
 /** Настройки чатов, события и упоминания — как notifications.js, prefs.js, mentions.js. */
 
@@ -28,9 +29,18 @@ export const prefOf = (userId: number, kind: PrefKind, targetId: number) =>
 export const mutedFor = (userId: number, kind: PrefKind, targetId: number | null) =>
   targetId != null && Boolean(prefOf(userId, kind, targetId)?.muted);
 
-export const prefFields = (userId: number, kind: PrefKind, targetId: number) => {
+/**
+ * Настройки строки списка. `lastAt` — время последнего сообщения: чат выходит
+ * из архива с новым сообщением, если не приглушён (как inArchive() на сервере).
+ */
+export const prefFields = (userId: number, kind: PrefKind, targetId: number, lastAt: string | null = null) => {
   const x = prefOf(userId, kind, targetId);
-  return { pinnedAt: x?.pinnedAt ?? null, muted: Boolean(x?.muted) };
+  const archivedAt = x?.archivedAt ?? null;
+  return {
+    pinnedAt: x?.pinnedAt ?? null,
+    muted: Boolean(x?.muted),
+    archived: archivedAt != null && (Boolean(x?.muted) || !lastAt || lastAt <= archivedAt),
+  };
 };
 
 /** Общий счётчик ЛС — без приглушённых собеседников. */
@@ -38,7 +48,11 @@ export const dmUnreadTotal = (userId: number) =>
   db.messages.filter((m) => m.toId === userId && !m.readAt && !mutedFor(userId, 'dm', m.fromId)).length;
 
 export const dropPrefs = (kind: PrefKind, targetId: number, userId?: number) => {
-  db.prefs = db.prefs.filter((x) => !(x.kind === kind && x.targetId === targetId && (userId == null || x.userId === userId)));
+  const gone = (x: { kind: PrefKind; targetId: number; userId: number }) =>
+    x.kind === kind && x.targetId === targetId && (userId == null || x.userId === userId);
+  db.prefs = db.prefs.filter((x) => !gone(x));
+  // Черновики исчезают вместе с настройками: цель пропала — отправлять их некуда.
+  db.drafts = db.drafts.filter((x) => !gone(x));
 };
 
 export function notify(input: NotifyInput) {
@@ -59,7 +73,7 @@ export function notify(input: NotifyInput) {
 
   // Лайк и подписка: включение-выключение не должно быть способом дёргать
   // человека бесконечно.
-  if ((kind === 'like' || kind === 'follow') && db.notifications.some(sameObject)) return;
+  if ((kind === 'like' || kind === 'follow' || kind === 'repost' || kind === 'follow_request') && db.notifications.some(sameObject)) return;
 
   // Сообщения схлопываются: на диалог или чат приходится не больше одного
   // непрочитанного события, иначе лента станет дублем переписки.
@@ -73,6 +87,19 @@ export function notify(input: NotifyInput) {
   db.notifications.push({
     id: id(), userId, actorId, kind,
     postId: post, commentId: comment, chatId: chat, messageId: input.messageId ?? null,
+    createdAt: new Date().toISOString(), readAt: null,
+  });
+}
+
+/**
+ * «Вход в аккаунт» — как notifyLogin() на сервере: мимо notify() с его «себе
+ * не уведомляем», автор события — сам человек.
+ */
+export function notifyLogin(userId: number) {
+  db.notifications.push({
+    id: id(), userId, actorId: userId, kind: 'new_login',
+    postId: null, commentId: null, chatId: null, messageId: null,
+    device: deviceName(typeof navigator === 'undefined' ? null : navigator.userAgent),
     createdAt: new Date().toISOString(), readAt: null,
   });
 }
@@ -96,11 +123,16 @@ export function saveMentions(chatId: number, messageId: number, authorId: number
   );
 }
 
-export const unreadMentions = (chatId: number, userId: number) => {
+/** Непрочитанные упоминания в чате — id сообщений по порядку, как у сервера для кнопки «@». */
+export const unreadMentionIds = (chatId: number, userId: number) => {
   const lastRead = memberRow(chatId, userId)?.lastReadId ?? 0;
-  return db.chatMentions.filter((x) => x.userId === userId && x.messageId > lastRead
-    && db.chatMessages.some((m) => m.id === x.messageId && m.chatId === chatId)).length;
+  return db.chatMentions
+    .filter((x) => x.userId === userId && x.messageId > lastRead && db.chatMessages.some((m) => m.id === x.messageId && m.chatId === chatId))
+    .map((x) => x.messageId)
+    .sort((a, b) => a - b);
 };
+
+export const unreadMentions = (chatId: number, userId: number) => unreadMentionIds(chatId, userId).length;
 
 /** Снятие лайка и отписка убирают только **непрочитанное** событие о себе. */
 export function dropNotification(input: NotifyInput) {
@@ -156,5 +188,6 @@ export const toNotification = (n: DbNotification): NotificationItem => {
       const m = n.messageId != null ? db.chatMessages.find((x) => x.id === n.messageId) : undefined;
       return m ? { id: m.id, excerpt: excerpt(m.body) } : null;
     })(),
+    device: n.kind === 'new_login' ? n.device ?? null : null,
   };
 };

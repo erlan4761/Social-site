@@ -1,5 +1,5 @@
-import { useEffect, useId, useRef, useState } from 'react';
-import { type AttachmentInput, type Author } from '../../api';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { type AttachmentInput, type Author, type SendOptions } from '../../api';
 import { canRecord, mmss, useRecorder } from '../../voice';
 import { Icon } from '../Icon';
 import { Monogram } from '../Monogram';
@@ -7,7 +7,9 @@ import { ScheduleDialog } from '../Scheduled';
 import { StickerPicker } from '../StickerPicker';
 import { fileSize } from './format';
 import { VideoNotePreview } from './attachments';
+import { useDraft, type DraftTarget } from './draft';
 import { mentionQuery, fold } from './MessageText';
+import { FORMATS, applyMark, markForKey } from './markup';
 
 /* ─ Поле ввода ──────────────────────────────────────────────────────────
    Текст, файлы, голосовые и «кружки», упоминания, стикеры, «отправить позже». */
@@ -31,6 +33,12 @@ export type ComposerMode =
 
 /** Потолок вложения — как у сервера: больше он всё равно не примет. */
 const FILE_MAX = 40 * 1024 * 1024;
+/** Файлов за раз — как фото в альбоме у сервера и в Телеграме. */
+const FILES_MAX = 10;
+
+const isMedia = (f: File) => f.type.startsWith('image/') || f.type.startsWith('video/');
+/** Код нового альбома — его придумывает клиент (см. messageExtras.js на сервере). */
+export const newAlbumId = () => crypto.randomUUID().replace(/-/g, '');
 /** Что предлагает окно выбора файла. Решает всё равно сервер — по содержимому. */
 const ACCEPT = 'image/*,video/*,audio/*,.pdf,.zip,.docx,.xlsx,.pptx';
 
@@ -38,7 +46,7 @@ type ComposerProps = {
   placeholder: string;
   /** Отправка или сохранение правки. `true` — готово, поле очищается;
    *  `false` — ошибка, текст остаётся. */
-  onSend: (text: string) => Promise<boolean>;
+  onSend: (text: string, opts?: SendOptions) => Promise<boolean>;
   /** Отправка с вложением: файл с подписью или голосовое. Без неё скрепки и
    *  микрофона нет. */
   onSendAttachment?: (input: Omit<AttachmentInput, 'replyTo'>) => Promise<boolean>;
@@ -57,6 +65,12 @@ type ComposerProps = {
   onSchedule?: (text: string, sendAt: Date) => Promise<void>;
   /** Отправить стикер — кнопка со смайликом у поля ввода. */
   onSendSticker?: (id: string) => Promise<boolean>;
+  /** Черновик этого чата на сервере. Родитель даёт полю `key` по чату. */
+  draft?: DraftTarget;
+  /** Несколько фото и видео уходят альбомом (ЛС и группы); иначе — по одному. */
+  albums?: boolean;
+  /** «Отправить без звука» в меню кнопки отправки — в личке и группах. */
+  silent?: boolean;
 };
 
 export function Composer({
@@ -72,25 +86,34 @@ export function Composer({
   onCreatePoll,
   onSchedule,
   onSendSticker,
+  draft,
+  albums = false,
+  silent = false,
 }: ComposerProps) {
+  /** Меню кнопки отправки: «без звука» и «позже» — правый клик или долгое нажатие. */
+  const [sendMenu, setSendMenu] = useState(false);
   const [scheduling, setScheduling] = useState<string | null>(null);
   const [stickersOpen, setStickersOpen] = useState(false);
   const id = useId();
   const [caret, setCaret] = useState(0);
+  /** Выделение в поле — есть ли что оформлять (полоса «Ж К З <> ▒»). */
+  const [selected, setSelected] = useState(false);
   const [pickIndex, setPickIndex] = useState(0);
   const [dismissed, setDismissed] = useState<number | null>(null);
   const field = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
-  const [pending, setPending] = useState<File | null>(null);
-  const [preview, setPreview] = useState<string | null>(null);
+  const [pending, setPending] = useState<File[]>([]);
+  const [previews, setPreviews] = useState<(string | null)[]>([]);
+  const [dropping, setDropping] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
   const lastTyping = useRef(0);
   const editing = mode?.kind === 'edit';
   const left = LIMIT - text.length;
-  const ready = (text.trim().length > 0 || pending != null) && left >= 0 && !sending;
+  const ready = (text.trim().length > 0 || pending.length > 0) && left >= 0 && !sending;
   const attachable = Boolean(onSendAttachment) && !editing;
+  const drafts = useDraft(draft, text, setText, editing);
 
   const voice = useRecorder((rec) => {
     if (!onSendAttachment) return;
@@ -102,56 +125,91 @@ export function Composer({
     ).finally(() => setSending(false));
   });
 
-  // Вход в правку подставляет текст сообщения, выход из неё — очищает поле:
-  // иначе после «Отмена» в поле остался бы старый текст, похожий на черновик.
+  // Вход в правку подставляет текст сообщения, выход из неё возвращает
+  // черновик (или пустое поле): иначе после «Отмена» в поле остался бы старый
+  // текст сообщения, похожий на черновик.
   const modeKey = mode ? `${mode.kind}:${mode.id}` : '';
   const editBody = mode?.kind === 'edit' ? mode.body : null;
   const wasEditing = useRef(false);
   useEffect(() => {
     if (editBody != null) {
+      if (!wasEditing.current) drafts.flush();
       setText(editBody);
       wasEditing.current = true;
     } else if (wasEditing.current) {
-      setText('');
+      setText(drafts.body());
       wasEditing.current = false;
     }
     if (modeKey) field.current?.focus();
   }, [modeKey, editBody]);
 
-  // Миниатюра выбранного фото — через object URL, который надо отпускать.
+  // Миниатюры выбранных фото — через object URL, которые надо отпускать.
   useEffect(() => {
-    if (!pending || !pending.type.startsWith('image/')) {
-      setPreview(null);
-      return;
-    }
-    const url = URL.createObjectURL(pending);
-    setPreview(url);
-    return () => URL.revokeObjectURL(url);
+    const urls = pending.map((f) => (f.type.startsWith('image/') ? URL.createObjectURL(f) : null));
+    setPreviews(urls);
+    return () => urls.forEach((u) => u && URL.revokeObjectURL(u));
   }, [pending]);
 
-  function pick(file: File | null | undefined) {
+  /** Добавить файлы — из окна выбора, перетаскиванием или вставкой из буфера. */
+  function pick(files: FileList | File[] | null | undefined) {
     setFileError(null);
-    if (!file) return;
-    if (file.size > FILE_MAX) {
-      setFileError('Файл больше 40 МБ — такой не отправить.');
-      return;
+    const list = [...(files ?? [])];
+    if (list.length === 0) return;
+    const fits = list.filter((f) => f.size <= FILE_MAX);
+    const problems: string[] = [];
+    if (fits.length < list.length) problems.push('Файлы больше 40 МБ не отправить — их пропустили.');
+    let next = [...pending, ...fits];
+    if (next.length > FILES_MAX) {
+      next = next.slice(0, FILES_MAX);
+      problems.push(`За раз — не больше ${FILES_MAX} файлов.`);
     }
-    setPending(file);
+    if (problems.length) setFileError(problems.join(' '));
+    setPending(next);
     field.current?.focus();
   }
 
-  async function submit() {
+  /**
+   * Файлы по одному запросу на каждый. Фото и видео (два и больше) — альбомом:
+   * общий код, подпись у первого, как в Телеграме. Не ушёл какой-то — он и
+   * следующие остаются в поле, отправленные уже не повторяются.
+   */
+  async function sendFiles(caption: string, quiet = false) {
+    const album = albums && pending.length > 1 && pending.every(isMedia) ? newAlbumId() : undefined;
+    for (let i = 0; i < pending.length; i++) {
+      const f = pending[i];
+      const ok = await onSendAttachment!({ file: f, name: f.name, body: i === 0 ? caption : '', album, silent: quiet || undefined });
+      if (!ok) {
+        if (i > 0) {
+          setPending(pending.slice(i));
+          drafts.clear();
+          setText('');
+        }
+        return false;
+      }
+    }
+    return true;
+  }
+
+  async function submit(opts?: SendOptions) {
     const trimmed = text.trim();
-    if ((!trimmed && !pending) || trimmed.length > LIMIT || sending) return;
+    if ((!trimmed && pending.length === 0) || trimmed.length > LIMIT || sending) return;
     setSending(true);
     const ok =
-      pending && onSendAttachment && !editing
-        ? await onSendAttachment({ file: pending, name: pending.name, body: trimmed })
-        : await onSend(trimmed);
+      pending.length > 0 && onSendAttachment && !editing
+        ? await sendFiles(trimmed, opts?.silent)
+        : opts?.silent
+          ? await onSend(trimmed, opts)
+          : await onSend(trimmed);
     setSending(false);
     if (ok) {
-      setText('');
-      setPending(null);
+      if (editing) {
+        // Правка сохранена — в поле возвращается то, что было до неё.
+        setText(drafts.body());
+      } else {
+        drafts.clear();
+        setText('');
+      }
+      setPending([]);
       wasEditing.current = false;
     }
     field.current?.focus();
@@ -182,11 +240,102 @@ export function Composer({
     });
   }
 
+  /** Обернуть выделение знаком разметки (или развернуть обратно). Выделение
+   *  ставится сразу после того, как поле получило новый текст, — не через
+   *  кадр анимации: в фоновой вкладке его можно не дождаться. */
+  const nextSelection = useRef<[number, number] | null>(null);
+  function format(mark: string) {
+    const el = field.current;
+    if (!el) return;
+    const r = applyMark(text, el.selectionStart, el.selectionEnd, mark);
+    nextSelection.current = [r.start, r.end];
+    setText(r.text);
+  }
+  useLayoutEffect(() => {
+    const el = field.current;
+    const range = nextSelection.current;
+    if (!el || !range) return;
+    nextSelection.current = null;
+    el.focus();
+    el.setSelectionRange(range[0], range[1]);
+    setSelected(range[1] > range[0]);
+  }, [text]);
+
+  const menuRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!sendMenu) return;
+    menuRef.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
+    const onDown = (e: PointerEvent) => {
+      if (!menuRef.current?.contains(e.target as Node)) setSendMenu(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSendMenu(false);
+        field.current?.focus();
+      }
+    };
+    document.addEventListener('pointerdown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('pointerdown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [sendMenu]);
+  // Отложить можно обычное сообщение — без ответа, правки и файла.
+  const canSchedule = Boolean(onSchedule) && !mode && pending.length === 0;
+  const canSilent = silent && !editing;
+
+  // Перетащить файлы можно на всю переписку, а не только на поле ввода:
+  // слушаем ближайшую панель чата (.pane), подсветка — там же.
+  const wrap = useRef<HTMLDivElement>(null);
+  const pickRef = useRef(pick);
+  pickRef.current = pick;
+  useEffect(() => {
+    const zone = wrap.current?.closest<HTMLElement>('.pane');
+    if (!zone || !attachable) return;
+    let depth = 0;
+    const hasFiles = (e: DragEvent) => Boolean(e.dataTransfer?.types.includes('Files'));
+    const enter = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      depth += 1;
+      setDropping(true);
+    };
+    const over = (e: DragEvent) => {
+      if (hasFiles(e)) e.preventDefault();
+    };
+    const leave = () => {
+      depth = Math.max(0, depth - 1);
+      if (depth === 0) setDropping(false);
+    };
+    const drop = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      depth = 0;
+      setDropping(false);
+      pickRef.current(e.dataTransfer?.files);
+    };
+    zone.addEventListener('dragenter', enter);
+    zone.addEventListener('dragover', over);
+    zone.addEventListener('dragleave', leave);
+    zone.addEventListener('drop', drop);
+    return () => {
+      zone.removeEventListener('dragenter', enter);
+      zone.removeEventListener('dragover', over);
+      zone.removeEventListener('dragleave', leave);
+      zone.removeEventListener('drop', drop);
+    };
+  }, [attachable]);
+
   // Пустое поле без файла — вместо «Отправить» микрофон, как в Телеграме.
-  const showMic = attachable && canRecord() && !text.trim() && !pending;
+  const showMic = attachable && canRecord() && !text.trim() && pending.length === 0;
 
   return (
-    <div className="composer-wrap">
+    <div className="composer-wrap" ref={wrap}>
+      {dropping && (
+        <div className="drop-hint" aria-hidden="true">
+          Отпустите — файлы прикрепятся{albums ? ' (фото и видео уйдут альбомом)' : ''}
+        </div>
+      )}
       {mode && (
         <div className={mode.kind === 'edit' ? 'composer-mode edit' : 'composer-mode'}>
           <Icon name={mode.kind === 'edit' ? 'edit' : 'reply'} size={20} />
@@ -211,22 +360,50 @@ export function Composer({
         </div>
       )}
 
-      {pending && (
+      {pending.length === 1 && (
         <div className="composer-file">
-          {preview ? (
-            <img className="composer-file-thumb" src={preview} alt="" />
+          {previews[0] ? (
+            <img className="composer-file-thumb" src={previews[0]} alt="" />
           ) : (
             <span className="composer-file-icon">
-              <Icon name={pending.type.startsWith('audio/') ? 'music' : 'file'} size={22} />
+              <Icon name={pending[0].type.startsWith('audio/') ? 'music' : 'file'} size={22} />
             </span>
           )}
           <span className="composer-file-text">
-            <strong>{pending.name}</strong>
-            <span>{fileSize(pending.size)}</span>
+            <strong>{pending[0].name}</strong>
+            <span>{fileSize(pending[0].size)}</span>
           </span>
-          <button className="icon-btn" type="button" aria-label="Убрать файл" onClick={() => setPending(null)}>
+          <button className="icon-btn" type="button" aria-label="Убрать файл" onClick={() => setPending([])}>
             <Icon name="close" size={18} />
           </button>
+        </div>
+      )}
+      {pending.length > 1 && (
+        <div className="composer-files">
+          <ul>
+            {pending.map((f, i) => (
+              <li key={`${f.name}-${i}`}>
+                {previews[i] ? (
+                  <img className="composer-file-thumb" src={previews[i]!} alt="" />
+                ) : (
+                  <span className="composer-file-icon" title={f.name}>
+                    <Icon name={f.type.startsWith('video/') ? 'video' : f.type.startsWith('audio/') ? 'music' : 'file'} size={20} />
+                  </span>
+                )}
+                <button
+                  className="composer-files-remove"
+                  type="button"
+                  aria-label={`Убрать «${f.name}»`}
+                  onClick={() => setPending((prev) => prev.filter((_, j) => j !== i))}
+                >
+                  <Icon name="close" size={14} />
+                </button>
+              </li>
+            ))}
+          </ul>
+          <span className="composer-files-note">
+            {albums && pending.every(isMedia) ? `Альбом: ${pending.length} — подпись будет у первого` : `Файлов: ${pending.length} — каждый отдельным сообщением`}
+          </span>
         </div>
       )}
 
@@ -234,6 +411,25 @@ export function Composer({
         <p className="composer-error" role="alert">
           {fileError ?? voice.error}
         </p>
+      )}
+
+      {selected && !voice.recording && (
+        <div className="format-bar" role="toolbar" aria-label="Оформление выделенного текста">
+          {FORMATS.map((f) => (
+            <button
+              key={f.mark}
+              className={`format-btn format-${f.name}`}
+              type="button"
+              title={`${f.label} (${f.keys})`}
+              aria-label={f.label}
+              // mousedown, а не click: выделение в поле не должно пропасть.
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => format(f.mark)}
+            >
+              {f.short}
+            </button>
+          ))}
+        </div>
       )}
 
       {suggestions.length > 0 && (
@@ -349,9 +545,10 @@ export function Composer({
                 ref={picker}
                 type="file"
                 accept={ACCEPT}
+                multiple
                 hidden
                 onChange={(e) => {
-                  pick(e.target.files?.[0]);
+                  pick(e.target.files);
                   e.target.value = '';
                 }}
               />
@@ -359,19 +556,27 @@ export function Composer({
           )}
 
           <label className="sr-only" htmlFor={id}>
-            {editing ? 'Новый текст сообщения' : pending ? 'Подпись к файлу' : 'Сообщение'}
+            {editing ? 'Новый текст сообщения' : pending.length ? 'Подпись к файлу' : 'Сообщение'}
           </label>
           <textarea
             id={id}
             ref={field}
             rows={1}
             value={text}
-            placeholder={pending ? 'Подпись' : placeholder}
+            placeholder={pending.length ? 'Подпись' : placeholder}
             autoFocus={autoFocus && !touch()}
             aria-autocomplete={mentionables ? 'list' : undefined}
             aria-controls={suggestions.length ? `${id}-mentions` : undefined}
             aria-activedescendant={suggestions.length ? `${id}-mention-${suggestions[active].id}` : undefined}
-            onSelect={(e) => setCaret(e.currentTarget.selectionStart)}
+            onSelect={(e) => {
+              setCaret(e.currentTarget.selectionStart);
+              setSelected(e.currentTarget.selectionEnd > e.currentTarget.selectionStart);
+            }}
+            onBlur={(e) => {
+              // Полоса нужна, пока человек оформляет; ушёл из поля — прячется.
+              // Нажатие на её кнопки поле не покидает (mousedown выше).
+              if (!e.relatedTarget?.closest('.format-bar')) setSelected(false);
+            }}
             onChange={(e) => {
               setText(e.target.value);
               setCaret(e.target.selectionStart);
@@ -384,13 +589,18 @@ export function Composer({
             }}
             // Вставка картинки из буфера (скриншот) — сразу вложение, как в Телеграме.
             onPaste={(e) => {
-              const file = attachable ? e.clipboardData.files[0] : undefined;
-              if (file) {
+              if (attachable && e.clipboardData.files.length > 0) {
                 e.preventDefault();
-                pick(file);
+                pick(e.clipboardData.files);
               }
             }}
             onKeyDown={(e) => {
+              const mark = markForKey(e);
+              if (mark) {
+                e.preventDefault();
+                format(mark);
+                return;
+              }
               if (suggestions.length > 0) {
                 if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
                   e.preventDefault();
@@ -409,13 +619,13 @@ export function Composer({
                   return;
                 }
               }
-              if (e.key === 'Escape' && (mode || pending)) {
+              if (e.key === 'Escape' && (mode || pending.length)) {
                 e.preventDefault();
-                if (pending) setPending(null);
+                if (pending.length) setPending([]);
                 else onCancelMode?.();
                 return;
               }
-              if (e.key === 'ArrowUp' && !text && !mode && !pending && onEditLast) {
+              if (e.key === 'ArrowUp' && !text && !mode && !pending.length && onEditLast) {
                 e.preventDefault();
                 onEditLast();
                 return;
@@ -479,18 +689,55 @@ export function Composer({
               type="submit"
               disabled={!ready}
               aria-label={editing ? 'Сохранить' : 'Отправить'}
-              title={onSchedule && !mode ? 'Отправить. Правый клик или долгое нажатие — отправить позже' : undefined}
+              aria-haspopup={canSilent || canSchedule ? 'menu' : undefined}
+              title={
+                canSilent || canSchedule
+                  ? `Отправить. Правый клик или долгое нажатие — ${[canSilent && 'без звука', canSchedule && 'позже'].filter(Boolean).join(' или ')}`
+                  : undefined
+              }
               onContextMenu={(e) => {
-                // Отложить можно обычное сообщение — без ответа, правки и файла.
-                if (!onSchedule || mode || pending || !ready) return;
+                if (!ready || (!canSilent && !canSchedule)) return;
                 e.preventDefault();
-                setScheduling(text.trim());
+                setSendMenu(true);
               }}
             >
               <Icon name={editing ? 'check' : 'send'} size={20} />
             </button>
           )}
         </form>
+      )}
+
+      {sendMenu && (
+        <div className="send-menu" ref={menuRef} role="menu" aria-label="Как отправить">
+          {canSilent && (
+            <button
+              type="button"
+              role="menuitem"
+              className="msg-menu-item"
+              onClick={() => {
+                setSendMenu(false);
+                void submit({ silent: true });
+              }}
+            >
+              <Icon name="bell-off" size={18} />
+              Отправить без звука
+            </button>
+          )}
+          {canSchedule && (
+            <button
+              type="button"
+              role="menuitem"
+              className="msg-menu-item"
+              onClick={() => {
+                setSendMenu(false);
+                setScheduling(text.trim());
+              }}
+            >
+              <Icon name="clock" size={18} />
+              Отправить позже
+            </button>
+          )}
+        </div>
       )}
     </div>
   );

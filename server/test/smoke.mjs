@@ -2,6 +2,7 @@
 // Сервер нужно поднять с RELAX_RATE_LIMITS=1, иначе лимит регистраций
 // (10 в час на IP) остановит прогон на середине.
 import { DatabaseSync } from 'node:sqlite';
+import { createHmac, randomBytes, scryptSync } from 'node:crypto';
 
 // Сам прогон лимиты не проверяет — с RELAX_RATE_LIMITS=1 их и нет. Если такую
 // проверку когда-нибудь добавят, API_URL обязан быть http://127.0.0.1:<порт>,
@@ -34,6 +35,56 @@ function lastResetToken(email) {
   }
 }
 
+/*
+ * Старые аккаунты — как до входа по номеру: логин, почта, пароль. Через API
+ * их больше не создать (регистрация — только по номеру телефона), поэтому
+ * тест кладёт их прямо в базу — ровно такими, какими они остались у людей, —
+ * а входит обычным /auth/login. Регистрацию по номеру проверяет отдельная
+ * секция в конце, с поддельной службой SMS.
+ */
+const LEGACY_SALT = randomBytes(16);
+// Тот же формат, что у hashPassword() сервера: scrypt$соль$ключ.
+const LEGACY_HASH = ['scrypt', LEGACY_SALT.toString('hex'), scryptSync('parol12345', LEGACY_SALT, 64).toString('hex')].join('$');
+let legacyDb = null;
+/** Код приложения-аутентификатора (RFC 6238) — на `shift` шагов по 30 с вперёд. */
+function totpCode(secret, shift = 0) {
+  const B32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  let bits = 0;
+  let value = 0;
+  const bytes = [];
+  for (const ch of secret) {
+    value = (value << 5) | B32.indexOf(ch);
+    bits += 5;
+    if (bits >= 8) {
+      bytes.push((value >>> (bits - 8)) & 255);
+      bits -= 8;
+    }
+  }
+  const counter = Buffer.alloc(8);
+  counter.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 30_000) + shift));
+  const mac = createHmac('sha1', Buffer.from(bytes)).update(counter).digest();
+  const offset = mac[mac.length - 1] & 15;
+  return String((mac.readUInt32BE(offset) & 0x7fffffff) % 1_000_000).padStart(6, '0');
+}
+
+async function legacySignUp(client, username, displayName) {
+  if (!legacyDb) {
+    legacyDb = new DatabaseSync(process.env.DB_PATH);
+    legacyDb.exec('PRAGMA busy_timeout = 5000');
+  }
+  legacyDb.prepare(`
+    INSERT INTO users (username, display_name, bio, email, password_hash, created_at) VALUES (?, ?, '', ?, ?, ?)
+  `).run(username.toLowerCase(), displayName, `${username.toLowerCase()}@example.test`, LEGACY_HASH, new Date().toISOString());
+  const res = await client('/auth/login', { method: 'POST', body: JSON.stringify({ username, password: 'parol12345' }) });
+  // Аккаунт «уже бывал в сети»: его первый вход в тесте — подготовка, а не
+  // новость. Событие «Вход в аккаунт» убираем, чтобы секции считали только
+  // свои события; сами уведомления о входе проверяет отдельная секция.
+  legacyDb.prepare(`
+    DELETE FROM notifications WHERE kind = 'new_login' AND user_id = (SELECT id FROM users WHERE username = ?)
+  `).run(username.toLowerCase());
+  return res;
+}
+
 let pass = 0, fail = 0;
 const check = (name, ok, detail = '') => {
   if (ok) { pass++; console.log(`  ok   ${name}`); }
@@ -49,6 +100,7 @@ function makeClient() {
         // FormData ставит свой Content-Type с boundary — перебивать нельзя.
         ...(init.body && !(init.body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}),
         ...(cookie ? { Cookie: cookie } : {}),
+        ...init.headers,
       },
     });
     const setCookie = res.headers.getSetCookie?.() ?? [];
@@ -75,8 +127,8 @@ const userA = `alice_${stamp}`;
 const userB = `bob_${stamp}`;
 
 console.log('\n— регистрация и сессия —');
-let r = await a('/auth/register', { method: 'POST', body: JSON.stringify({ username: userA, displayName: 'Алиса Иванова', email: `${userA}@example.test`, password: 'parol12345' }) });
-check('register 201', r.status === 201, JSON.stringify(r.body));
+let r = await legacySignUp(a, userA, 'Алиса Иванова');
+check('старый аккаунт входит по логину и паролю', r.status === 200, JSON.stringify(r.body));
 check('вернулся пользователь', r.body.user?.username === userA, JSON.stringify(r.body));
 check('хэш пароля не утёк', !JSON.stringify(r.body).includes('scrypt'));
 
@@ -86,19 +138,15 @@ check('me видит сессию', r.body.user?.username === userA, JSON.string
 r = await anon('/auth/me');
 check('me без куки = null', r.body.user === null, JSON.stringify(r.body));
 
-console.log('\n— валидация —');
-r = await b('/auth/register', { method: 'POST', body: JSON.stringify({ username: 'ЮзерКириллица', displayName: 'x', email: `kir_${stamp}@example.test`, password: 'parol12345' }) });
-check('кириллица в логине отклонена', r.status === 400, `${r.status} ${JSON.stringify(r.body)}`);
-
-r = await b('/auth/register', { method: 'POST', body: JSON.stringify({ username: `zed_${stamp}`, displayName: 'z', email: `zed_${stamp}@example.test`, password: 'korotk' }) });
-check('короткий пароль отклонён', r.status === 400, `${r.status} ${JSON.stringify(r.body)}`);
-
-r = await b('/auth/register', { method: 'POST', body: JSON.stringify({ username: userA.toUpperCase(), displayName: 'дубль', email: `dup_${stamp}@example.test`, password: 'parol12345' }) });
-check('занятый логин (в другом регистре) отклонён', r.status === 409, `${r.status} ${JSON.stringify(r.body)}`);
+console.log('\n— регистрация по логину закрыта —');
+r = await b('/auth/register', { method: 'POST', body: JSON.stringify({ username: `zed_${stamp}`, displayName: 'z', email: `zed_${stamp}@example.test`, password: 'parol12345' }) });
+check('регистрация по логину и почте — 410, только по номеру', r.status === 410, `${r.status} ${JSON.stringify(r.body)}`);
+r = await anon('/auth/login', { method: 'POST', body: JSON.stringify({ username: `zed_${stamp}`, password: 'parol12345' }) });
+check('и аккаунт не появился', r.status === 401, `${r.status}`);
 
 console.log('\n— вход —');
-r = await b('/auth/register', { method: 'POST', body: JSON.stringify({ username: userB, displayName: 'Борис', email: `${userB}@example.test`, password: 'parol12345' }) });
-check('второй пользователь создан', r.status === 201, JSON.stringify(r.body));
+r = await legacySignUp(b, userB, 'Борис');
+check('второй пользователь создан', r.status === 200, JSON.stringify(r.body));
 
 r = await anon('/auth/login', { method: 'POST', body: JSON.stringify({ username: userA, password: 'nepravilny' }) });
 check('неверный пароль = 401', r.status === 401);
@@ -329,7 +377,7 @@ check('в результатах нет пароля', !JSON.stringify(r.body).t
 console.log('\n— своя лента —');
 const userC = `carl_${stamp}`;
 const c = makeClient();
-await c('/auth/register', { method: 'POST', body: JSON.stringify({ username: userC, displayName: 'Карл', email: `${userC}@example.test`, password: 'parol12345' }) });
+await legacySignUp(c, userC, 'Карл');
 r = await c('/posts', { method: 'POST', body: JSON.stringify({ body: 'Пост постороннего, на которого никто не подписан' }) });
 const outsiderPost = r.body.post.id;
 
@@ -510,15 +558,6 @@ const firstPageIds = r.body.messages.map(m => m.id);
 r = await a(`/messages/${userB}?cursor=${r.body.nextCursor}`);
 check('вторая страница — более старые', r.body.messages.every(m => !firstPageIds.includes(m.id)), JSON.stringify(r.body.messages.map(m => m.id)));
 
-console.log('\n— email при регистрации —');
-r = await anon('/auth/register', { method: 'POST', body: JSON.stringify({ username: `noemail_${stamp}`, displayName: 'x', password: 'parol12345' }) });
-check('регистрация без email отклонена', r.status === 400, `${r.status} ${JSON.stringify(r.body)}`);
-
-r = await anon('/auth/register', { method: 'POST', body: JSON.stringify({ username: `bad_${stamp}`, displayName: 'x', email: 'не-похоже-на-почту', password: 'parol12345' }) });
-check('кривой email отклонён', r.status === 400, `${r.status} ${JSON.stringify(r.body)}`);
-
-r = await anon('/auth/register', { method: 'POST', body: JSON.stringify({ username: `second_${stamp}`, displayName: 'x', email: `${userA}@example.test`, password: 'parol12345' }) });
-check('занятый email (другой логин) отклонён', r.status === 409, `${r.status} ${JSON.stringify(r.body)}`);
 
 console.log('\n— восстановление пароля —');
 r = await anon('/auth/forgot-password', { method: 'POST', body: JSON.stringify({ email: `net_takogo_${stamp}@example.test` }) });
@@ -592,20 +631,17 @@ const userO = `oleg_${stamp}`;
 const userP = `pavel_${stamp}`;
 const userD = `dina_${stamp}`;
 
-const signUp = (client, name, displayName) => client('/auth/register', {
-  method: 'POST',
-  body: JSON.stringify({ username: name, displayName, email: `${name}@example.test`, password: 'parol12345' }),
-});
+const signUp = (client, name, displayName) => legacySignUp(client, name, displayName);
 
 console.log('\n— уведомления —');
 r = await signUp(n, userN, 'Ника');
-check('Ника зарегистрирована', r.status === 201, JSON.stringify(r.body));
+check('Ника зарегистрирована', r.status === 200 && Boolean(r.body.user), JSON.stringify(r.body));
 r = await signUp(o, userO, 'Олег');
-check('Олег зарегистрирован', r.status === 201, JSON.stringify(r.body));
+check('Олег зарегистрирован', r.status === 200 && Boolean(r.body.user), JSON.stringify(r.body));
 r = await signUp(p, userP, 'Павел');
-check('Павел зарегистрирован', r.status === 201, JSON.stringify(r.body));
+check('Павел зарегистрирован', r.status === 200 && Boolean(r.body.user), JSON.stringify(r.body));
 r = await signUp(d, userD, 'Дина');
-check('Дина зарегистрирована', r.status === 201, JSON.stringify(r.body));
+check('Дина зарегистрирована', r.status === 200 && Boolean(r.body.user), JSON.stringify(r.body));
 
 r = await guest('/notifications');
 check('лента событий требует входа', r.status === 401, `${r.status}`);
@@ -1049,10 +1085,7 @@ check('после разблокировки реплики вернулись',
 const bulk = [];
 for (let i = 0; i < 17; i++) {
   const name = `m${i}_${stamp}`;
-  await makeClient()('/auth/register', {
-    method: 'POST',
-    body: JSON.stringify({ username: name, displayName: `Участник ${i}`, email: `${name}@example.test`, password: 'parol12345' }),
-  });
+  await legacySignUp(makeClient(), name, `Участник ${i}`);
   bulk.push(name);
 }
 r = await n('/chats', { method: 'POST', body: JSON.stringify({ title: 'Ровно двадцать', members: [userO, userP, ...bulk] }) });
@@ -1144,11 +1177,11 @@ const sorted = (arr) => [...arr].sort((x, y) => x - y);
 
 console.log('\n— поиск по записям —');
 r = await signUp(fed, userF, 'Фёдор');
-check('Фёдор зарегистрирован', r.status === 201, JSON.stringify(r.body));
+check('Фёдор зарегистрирован', r.status === 200 && Boolean(r.body.user), JSON.stringify(r.body));
 r = await signUp(gal, userG, 'Галина');
-check('Галина зарегистрирована', r.status === 201, JSON.stringify(r.body));
+check('Галина зарегистрирована', r.status === 200 && Boolean(r.body.user), JSON.stringify(r.body));
 r = await signUp(igr, userI, 'Игорь');
-check('Игорь зарегистрирован', r.status === 201, JSON.stringify(r.body));
+check('Игорь зарегистрирован', r.status === 200 && Boolean(r.body.user), JSON.stringify(r.body));
 
 const pFilm = await post(fed, `Плёнка и проявка, ${MARK}`);
 const pFilm2 = await post(fed, `Отдал плёнку в проявку вчера, ${MARK}`);
@@ -1283,9 +1316,9 @@ check('удалённая запись сразу уходит из индекс
 
 console.log('\n— архив по датам —');
 r = await signUp(mil, userM, 'Мила');
-check('Мила зарегистрирована', r.status === 201, JSON.stringify(r.body));
+check('Мила зарегистрирована', r.status === 200 && Boolean(r.body.user), JSON.stringify(r.body));
 r = await signUp(nul, userNo, 'Нора');
-check('Нора зарегистрирована', r.status === 201, JSON.stringify(r.body));
+check('Нора зарегистрирована', r.status === 200 && Boolean(r.body.user), JSON.stringify(r.body));
 
 // Раскладка: 3 записи в мае 2026, 1 в ноябре 2025, 2 в марте 2024.
 const archPlan = [
@@ -1536,8 +1569,8 @@ const vera = makeClient();
 const yan = makeClient();
 const userV = `vera_${stamp}`;
 const userY = `yan_${stamp}`;
-await vera('/auth/register', { method: 'POST', body: JSON.stringify({ username: userV, displayName: 'Вера', email: `${userV}@example.test`, password: 'parol12345' }) });
-await yan('/auth/register', { method: 'POST', body: JSON.stringify({ username: userY, displayName: 'Ян', email: `${userY}@example.test`, password: 'parol12345' }) });
+await legacySignUp(vera, userV, 'Вера');
+await legacySignUp(yan, userY, 'Ян');
 
 // Свежесть: запрос с сессией только что прошёл, значит «был в сети» — секунды
 // назад. Пять минут — запас на медленную машину, а не допуск логики.
@@ -2101,10 +2134,27 @@ r = await dmPost(kira, userLe, withFile(PNG, 'схема.png', 'image/png'));
 const pinPhoto = r.body.message.id;
 await kira(`/messages/${userLe}/${pinPhoto}/pin`, { method: 'PUT' });
 r = await lev(`/messages/${userKi}`);
-check('новое закрепление заменяет прежнее; фото без подписи — «Фото»', r.body.pinned?.id === pinPhoto && r.body.pinned.body === 'Фото' && r.body.pinned.attachmentKind === 'image', JSON.stringify(r.body.pinned));
+check('второе закрепление — рядом с первым, свежее сверху; фото без подписи — «Фото»',
+  r.body.pinned?.id === pinPhoto && r.body.pinned.body === 'Фото' && r.body.pinned.attachmentKind === 'image'
+  && r.body.pins?.map((x) => x.id).join() === `${pinPhoto},${pinMe}`, JSON.stringify(r.body.pins));
 await kira(`/messages/${userLe}/${pinPhoto}`, { method: 'DELETE' });
 r = await lev(`/messages/${userKi}`);
-check('удалили закреплённое — полоса пропала', r.body.pinned === null, JSON.stringify(r.body.pinned));
+check('удалили закреплённое — осталось прежнее', r.body.pinned?.id === pinMe && r.body.pins?.length === 1, JSON.stringify(r.body.pins));
+r = await dmSend(lev, userKi, { body: 'Второй адрес — на всякий случай' });
+const pinSecond = r.body.message.id;
+await lev(`/messages/${userKi}/${pinSecond}/pin`, { method: 'PUT' });
+r = await kira(`/messages/${userLe}/${pinSecond}/pin`, { method: 'DELETE' });
+check('открепить одно — остальные на месте', r.status === 200 && r.body.pins?.map((x) => x.id).join() === `${pinMe}` && r.body.pinned?.id === pinMe, JSON.stringify(r.body));
+r = await kira(`/messages/${userLe}/abc/pin`, { method: 'DELETE' });
+check('открепить не номер — 404', r.status === 404, `${r.status}`);
+// Лимит — двадцать закреплённых на переписку.
+const manyPins = [];
+for (let i = 0; i < 20; i++) manyPins.push((await dmSend(kira, userLe, { body: `Закреп ${i}` })).body.message.id);
+for (const id of manyPins.slice(0, 19)) await kira(`/messages/${userLe}/${id}/pin`, { method: 'PUT' });
+r = await kira(`/messages/${userLe}/${manyPins[19]}/pin`, { method: 'PUT' });
+check('двадцать первое закрепление — 400', r.status === 400 && /открепите/.test(r.body.error ?? ''), `${r.status} ${r.body.error}`);
+r = await kira(`/messages/${userLe}/${pinMe}/pin`, { method: 'PUT' });
+check('повторно закрепить уже закреплённое — можно и на пределе', r.status === 200 && r.body.pins?.length === 20, `${r.status} ${r.body.pins?.length}`);
 await lev(`/messages/${userKi}/${pinMe}/pin`, { method: 'PUT' });
 r = await kira(`/messages/${userLe}/pin`, { method: 'DELETE' });
 check('открепить', r.status === 200, `${r.status}`);
@@ -2128,6 +2178,15 @@ r = await lev(`/chats/${pinChat}/messages`);
 check('участник видит закреплённое', r.body.pinned?.body === 'Сбор в 10:00 у проходной', JSON.stringify(r.body.pinned));
 r = await lev(`/chats/${pinChat}/pin`, { method: 'DELETE' });
 check('участник не открепляет — 403', r.status === 403, `${r.status}`);
+r = await lev(`/chats/${pinChat}/messages/${chatPinMsg}/pin`, { method: 'DELETE' });
+check('и по одному — тоже 403', r.status === 403, `${r.status}`);
+r = await kira(`/chats/${pinChat}/messages`, { method: 'POST', body: JSON.stringify({ body: 'И второе: обед в час' }) });
+const chatPin2 = r.body.message.id;
+await kira(`/chats/${pinChat}/messages/${chatPin2}/pin`, { method: 'PUT' });
+r = await lev(`/chats/${pinChat}/messages`);
+check('в группе закреплённых два', r.body.pins?.map((x) => x.id).join() === `${chatPin2},${chatPinMsg}`, JSON.stringify(r.body.pins));
+r = await kira(`/chats/${pinChat}/messages/${chatPin2}/pin`, { method: 'DELETE' });
+check('владелец открепляет одно', r.status === 200 && r.body.pins?.map((x) => x.id).join() === `${chatPinMsg}`, JSON.stringify(r.body));
 await kira(`/users/${userLe}/block`, { method: 'PUT' });
 r = await kira(`/chats/${pinChat}/messages`);
 check('закреплённое от заблокированного не показывается', r.body.pinned === null, JSON.stringify(r.body.pinned));
@@ -2144,6 +2203,14 @@ r = await yan(`/channels/${pinHandle}/posts`);
 check('читатель видит закреплённую', r.body.pinned?.id === rulesPost, JSON.stringify(r.body.pinned));
 r = await yan(`/channels/${pinHandle}/pin`, { method: 'DELETE' });
 check('читатель не открепляет — 403', r.status === 403, `${r.status}`);
+r = await kira(`/channels/${pinHandle}/posts`, { method: 'POST', body: JSON.stringify({ body: 'Расписание эфиров' }) });
+const schedulePost = r.body.post.id;
+r = await kira(`/channels/${pinHandle}/posts/${schedulePost}/pin`, { method: 'PUT' });
+check('в канале — две закреплённые', r.body.pins?.length === 2 && r.body.pinned?.id === schedulePost, JSON.stringify(r.body.pins));
+r = await yan(`/channels/${pinHandle}/posts/${schedulePost}/pin`, { method: 'DELETE' });
+check('читатель не открепляет и одну', r.status === 403, `${r.status}`);
+r = await kira(`/channels/${pinHandle}/posts/${schedulePost}/pin`, { method: 'DELETE' });
+check('владелец открепляет одну', r.status === 200 && r.body.pins?.map((x) => x.id).join() === `${rulesPost}`, JSON.stringify(r.body));
 await kira(`/channels/${pinHandle}/posts/${rulesPost}`, { method: 'DELETE' });
 r = await yan(`/channels/${pinHandle}/posts`);
 check('удалили публикацию — закрепа нет', r.body.pinned === null, JSON.stringify(r.body.pinned));
@@ -2466,7 +2533,14 @@ r = await pia(`/chats/${mChat}/messages/${m1}`, { method: 'PATCH', body: JSON.st
 check('правка: у убранного из текста упоминание погасло', (await mentionsOf(sol)) === 0 && (await mentionEvents(sol)).length === 0, `${await mentionsOf(sol)}`);
 check('правка: оставшийся не получил второго события', (await mentionEvents(ron)).length === 1 && (await mentionsOf(ron)) === 1, '');
 
+r = await ron(`/chats/${mChat}/messages`);
+check('для кнопки «@» — непрочитанные упоминания с первой страницей', JSON.stringify(r.body.unreadMentions) === JSON.stringify([m1]), JSON.stringify(r.body.unreadMentions));
+r = await ron(`/chats/${mChat}/messages?cursor=${m1 + 1000}`);
+check('на следующих страницах их нет', !('unreadMentions' in r.body), JSON.stringify(Object.keys(r.body)));
+r = await pia(`/chats/${mChat}/messages`);
+check('у автора — пусто', JSON.stringify(r.body.unreadMentions) === '[]', JSON.stringify(r.body.unreadMentions));
 await ron(`/chats/${mChat}/read`, { method: 'PUT' });
+check('прочитал — и для «@» пусто', JSON.stringify((await ron(`/chats/${mChat}/messages`)).body.unreadMentions) === '[]', '');
 check('прочитал чат — «@» пропал', (await mentionsOf(ron)) === 0, `${await mentionsOf(ron)}`);
 evs = await mentionEvents(ron);
 check('и событие упоминания прочитано', evs.length === 1 && evs[0].readAt != null, JSON.stringify(evs));
@@ -2753,7 +2827,7 @@ console.log('\n— push-уведомления —');
 // Своя «служба доставки» на localhost: принимает письмо сервера и
 // расшифровывает его ключом подписчика (aes128gcm, RFC 8291), как браузер.
 const { createServer } = await import('node:http');
-const { createECDH, createDecipheriv, hkdfSync, randomBytes } = await import('node:crypto');
+const { createECDH, createDecipheriv, hkdfSync } = await import('node:crypto');
 
 const inbox = [];
 let pushStatus = 201;
@@ -2857,7 +2931,2535 @@ pushStatus = 201;
 await subscribe(pa, endpointA);
 await pa('/auth/logout', { method: 'POST' });
 check('вышли на устройстве — его подписка ушла вместе с сеансом', subsOf(endpointA) === 0, `${subsOf(endpointA)}`);
+
+// О входе в аккаунт пуш уходит, даже когда вкладка открыта: чужой вход
+// важнее тишины.
+const endpointB = `http://127.0.0.1:${pushPort}/b`;
+await subscribe(pb, endpointB);
+const pbLive = await listen(pb);
+await pbLive.waitFor((e) => e.t === 'ready');
+const sentBefore = inbox.length;
+await makeClient()('/auth/login', { method: 'POST', body: JSON.stringify({ username: userPb, password: 'parol12345' }) });
+check('вход в аккаунт — пуш даже при открытой вкладке', await waitInbox(sentBefore + 1), `${inbox.length}`);
+let loginPush = null;
+try {
+  loginPush = decryptPush(inbox.at(-1).body);
+} catch (err) {
+  loginPush = { error: err.message };
+}
+check('в пуше о входе — устройство и путь в настройки', loginPush?.title === 'Вход в аккаунт' && loginPush.url === '/settings' && /^Неизвестное устройство\. Если это были не вы/.test(loginPush.body ?? ''), JSON.stringify(loginPush));
+pbLive.stop();
+
+// «Без звука»: событие и пуш есть, но пуш с флагом silent — не звенит.
+await sleep(300);
+await pa('/auth/login', { method: 'POST', body: JSON.stringify({ username: userPa, password: 'parol12345' }) });
+let quietFrom = inbox.length;
+await dmSend(pa, userPb, { body: 'Тихо, все спят', silent: true });
+await waitInbox(quietFrom + 1);
+let quiet = null;
+try {
+  quiet = decryptPush(inbox.at(-1).body);
+} catch (err) {
+  quiet = { error: err.message };
+}
+check('«без звука» — пуш приходит, но с silent', inbox.length === quietFrom + 1 && quiet?.silent === true && quiet.body === 'Тихо, все спят', JSON.stringify(quiet));
+quietFrom = inbox.length;
+await dmSend(pa, userPb, { body: 'А теперь громко' });
+await waitInbox(quietFrom + 1);
+try {
+  quiet = decryptPush(inbox.at(-1).body);
+} catch (err) {
+  quiet = { error: err.message };
+}
+check('обычное — без silent', quiet?.body === 'А теперь громко' && !('silent' in quiet), JSON.stringify(quiet));
+r = await pa(`/chats`, { method: 'POST', body: JSON.stringify({ title: 'Тихая группа', members: [userPb] }) });
+const silentChat = r.body.chat.id;
+quietFrom = inbox.length;
+r = await pa(`/chats/${silentChat}/messages`, { method: 'POST', body: JSON.stringify({ body: `@${userPb}, без звука`, silent: true }) });
+await waitInbox(quietFrom + 3);
+// Пуш о приглашении в чат приходит своим чередом — смотрим только на тихое сообщение.
+const quietPushes = inbox.slice(quietFrom).map((x) => { try { return decryptPush(x.body); } catch { return {}; } })
+  .filter((x) => x.body?.includes('без звука'));
+check('в группе «без звука» — и сообщение, и упоминание тихие', quietPushes.length === 2 && quietPushes.every((x) => x.silent === true), JSON.stringify(quietPushes));
 pushService.close();
+
+console.log('\n— вход и регистрация по номеру —');
+// Поддельный Twilio: сервер поднят с SMS_PROVIDER=twilio и TWILIO_API_BASE на
+// этот порт (см. README, «Тесты»). Тест читает коды из «отправленных» SMS —
+// так проверяется настоящий путь отправки, а не обходная дверь.
+const smsBox = [];
+let smsStatus = 201;
+const fakeTwilio = createServer((req, res) => {
+  const chunks = [];
+  req.on('data', (ch) => chunks.push(ch));
+  req.on('end', () => {
+    smsBox.push({ path: req.url, auth: req.headers.authorization, form: new URLSearchParams(Buffer.concat(chunks).toString()) });
+    res.writeHead(smsStatus, { 'Content-Type': 'application/json' }).end(JSON.stringify(smsStatus < 300 ? { sid: 'SMfake' } : { message: 'поддельная ошибка' }));
+  });
+});
+await new Promise((resolve) => fakeTwilio.listen(Number(process.env.FAKE_SMS_PORT ?? 3097), '127.0.0.1', resolve));
+const RESEND_WAIT = Number(process.env.SMS_RESEND_MS ?? 1500) + 200;
+
+const lastCode = (phone) => {
+  const sms = [...smsBox].reverse().find((s) => s.form.get('To') === phone);
+  return sms?.form.get('Body').match(/код (\d{6})/)?.[1] ?? null;
+};
+const tail = String(Date.now()).slice(-7);
+const phoneNew = `+9965${tail}1`;
+const phoneOther = `+9965${tail}2`;
+const phoneFail = `+9965${tail}3`;
+const start = (client, phone) => client('/auth/phone/start', { method: 'POST', body: JSON.stringify({ phone }) });
+const verify = (client, phone, code) => client('/auth/phone/verify', { method: 'POST', body: JSON.stringify({ phone, code }) });
+const wrongOf = (code) => String((Number(code) + 1) % 1_000_000).padStart(6, '0');
+
+r = await start(anon, '123');
+check('номер не в международном формате — 400', r.status === 400, `${r.status}`);
+const ph = makeClient();
+r = await start(ph, `+996 (5${tail.slice(0, 2)}) ${tail.slice(2, 4)}-${tail.slice(4)}-1`);
+check('код отправлен, номер приведён к E.164', r.status === 200 && r.body.phone === phoneNew && r.body.expiresIn === 300, `${r.status} ${JSON.stringify(r.body)}`);
+const sms1 = smsBox.at(-1);
+check('SMS ушло через Twilio: учётка, отправитель, получатель', sms1?.path === '/2010-04-01/Accounts/ACsmoke/Messages.json'
+  && sms1.auth === `Basic ${Buffer.from('ACsmoke:smoke-token').toString('base64')}` && sms1.form.get('From') === '+15550000000' && sms1.form.get('To') === phoneNew, JSON.stringify({ path: sms1?.path, to: sms1?.form.get('To') }));
+const code1 = lastCode(phoneNew);
+check('в SMS — шестизначный код', /^\d{6}$/.test(code1 ?? ''), sms1?.form.get('Body'));
+r = await start(ph, phoneNew);
+check('повторный код сразу — 429', r.status === 429, `${r.status}`);
+
+r = await verify(ph, phoneNew, wrongOf(code1));
+check('неверный код — 400 и сколько попыток осталось', r.status === 400 && /Осталось попыток: 4/.test(r.body.error), JSON.stringify(r.body));
+r = await verify(ph, phoneNew, code1);
+check('верный код для нового номера — к регистрации', r.status === 200 && r.body.status === 'signup' && typeof r.body.ticket === 'string', JSON.stringify(r.body));
+const signupTicket = r.body.ticket;
+r = await verify(ph, phoneNew, code1);
+check('тот же код второй раз не проходит', r.status === 400, `${r.status}`);
+
+const signup = (client, ticket, username, displayName = 'Телефон') =>
+  client('/auth/phone/signup', { method: 'POST', body: JSON.stringify({ ticket, username, displayName }) });
+r = await signup(ph, signupTicket, 'ЮзерКириллица');
+check('кириллица в логине — 400', r.status === 400, `${r.status}`);
+r = await signup(ph, signupTicket, userA.toUpperCase());
+check('занятый логин (в другом регистре) — 409', r.status === 409, `${r.status}`);
+r = await signup(ph, 'выдуманный-билет', `tel_${stamp}`);
+check('чужой билет — 400', r.status === 400, `${r.status}`);
+const userTel = `tel_${stamp}`;
+r = await signup(ph, signupTicket, userTel, 'Тел Телефонов');
+check('регистрация по номеру — 201 и сразу вход', r.status === 201 && r.body.user?.username === userTel && (await ph('/auth/me')).body.user?.username === userTel, JSON.stringify(r.body));
+r = await ph('/account');
+check('в настройках — номер, без пароля и без входа по логину', r.body.phone === phoneNew && r.body.hasPassword === false && r.body.passwordLogin === false && r.body.email === null, JSON.stringify(r.body));
+check('без галочки по номеру не находят и номер никому не виден', r.body.phoneFind === 'nobody' && r.body.phoneShow === 'nobody', JSON.stringify(r.body));
+r = await ph('/notifications');
+check('регистрация по номеру не шлёт «вход в аккаунт»', r.body.notifications?.length === 0, JSON.stringify(r.body.notifications));
+r = await signup(makeClient(), signupTicket, `tel2_${stamp}`);
+check('билет одноразовый', r.status === 400, `${r.status}`);
+r = await anon('/auth/login', { method: 'POST', body: JSON.stringify({ username: userTel, password: '' }) });
+check('по логину аккаунт по номеру не входит', r.status === 401, `${r.status}`);
+
+// Вход тем же номером — сразу внутрь, пароля нет.
+await sleep(RESEND_WAIT);
+const ph2 = makeClient();
+await start(ph2, phoneNew);
+r = await verify(ph2, phoneNew, lastCode(phoneNew));
+check('знакомый номер без пароля — сразу вход', r.body.status === 'signed-in' && r.body.user?.username === userTel && (await ph2('/auth/me')).body.user?.username === userTel, JSON.stringify(r.body));
+r = await ph('/notifications');
+check('вход по номеру — событие на остальных устройствах', r.body.notifications?.[0]?.kind === 'new_login' && r.body.unread === 1, JSON.stringify(r.body.notifications));
+
+// Двухэтапная проверка: пароль задаётся без текущего (его нет), дальше — после кода.
+r = await ph('/account/password', { method: 'PUT', body: JSON.stringify({ newPassword: 'dvuhetap12' }) });
+check('задать пароль впервые — без текущего', r.status === 200 && (await ph('/account')).body.hasPassword === true, `${r.status} ${JSON.stringify(r.body)}`);
+await sleep(RESEND_WAIT);
+const ph3 = makeClient();
+await start(ph3, phoneNew);
+r = await verify(ph3, phoneNew, lastCode(phoneNew));
+check('с паролем — после кода спрашивают его', r.body.status === 'password' && typeof r.body.ticket === 'string' && (await ph3('/auth/me')).body.user === null, JSON.stringify(r.body));
+const pwTicket = r.body.ticket;
+r = await ph3('/auth/phone/password', { method: 'POST', body: JSON.stringify({ ticket: pwTicket, password: 'ne-tot-parol' }) });
+check('неверный пароль — 403', r.status === 403, `${r.status}`);
+r = await ph3('/auth/phone/password', { method: 'POST', body: JSON.stringify({ ticket: pwTicket, password: 'dvuhetap12' }) });
+check('верный пароль — вход', r.status === 200 && (await ph3('/auth/me')).body.user?.username === userTel, `${r.status}`);
+r = await anon('/auth/login', { method: 'POST', body: JSON.stringify({ username: userTel, password: 'dvuhetap12' }) });
+check('пароль — второй шаг, а не вход по логину', r.status === 401, `${r.status}`);
+r = await ph('/account/password', { method: 'DELETE', body: JSON.stringify({ currentPassword: 'ne-tot' }) });
+check('выключить проверку без верного пароля — 403', r.status === 403, `${r.status}`);
+r = await ph('/account/password', { method: 'DELETE', body: JSON.stringify({ currentPassword: 'dvuhetap12' }) });
+check('выключить двухэтапную проверку', r.status === 200 && (await ph('/account')).body.hasPassword === false, `${r.status}`);
+// Старый аккаунт — логин, почта, пароль, как до входа по номеру.
+const oldie = makeClient();
+await legacySignUp(oldie, `oldie_${stamp}`, 'Старожил');
+r = await oldie('/account/password', { method: 'DELETE', body: JSON.stringify({ currentPassword: 'parol12345' }) });
+check('у старого аккаунта пароль не убрать — это его вход', r.status === 400, `${r.status}`);
+
+// Старый аккаунт привязывает номер.
+r = await oldie('/account/phone/start', { method: 'POST', body: JSON.stringify({ phone: phoneNew }) });
+check('чужой номер не привязать — 409', r.status === 409, `${r.status}`);
+r = await oldie('/account/phone/start', { method: 'POST', body: JSON.stringify({ phone: phoneOther }) });
+check('код на новый номер старого аккаунта', r.status === 200 && Boolean(lastCode(phoneOther)), `${r.status}`);
+r = await oldie('/account/phone', { method: 'PUT', body: JSON.stringify({ phone: phoneOther, code: wrongOf(lastCode(phoneOther)) }) });
+check('неверный код привязки — 400', r.status === 400, `${r.status}`);
+r = await oldie('/account/phone', { method: 'PUT', body: JSON.stringify({ phone: phoneOther, code: lastCode(phoneOther) }) });
+check('номер привязан', r.status === 200 && (await oldie('/account')).body.phone === phoneOther, `${r.status}`);
+await sleep(RESEND_WAIT);
+const aPhone = makeClient();
+await start(aPhone, phoneOther);
+r = await verify(aPhone, phoneOther, lastCode(phoneOther));
+check('старый аккаунт входит и по номеру — с паролем вторым шагом', r.body.status === 'password', JSON.stringify(r.body));
+r = await oldie('/account/phone', { method: 'DELETE' });
+check('старый аккаунт может отвязать номер', r.status === 200 && (await oldie('/account')).body.phone === null, `${r.status}`);
+r = await ph('/account/phone', { method: 'DELETE' });
+check('у аккаунта по номеру номер не убрать', r.status === 400, `${r.status}`);
+
+// Провайдер упал — честная ошибка, и код не «съеден».
+smsStatus = 500;
+r = await start(makeClient(), phoneFail);
+check('SMS не ушло — 502', r.status === 502, `${r.status}`);
+smsStatus = 201;
+r = await start(makeClient(), phoneFail);
+check('неудачная отправка не блокирует повтор', r.status === 200, `${r.status}`);
+const failCode = lastCode(phoneFail);
+for (let i = 0; i < 5; i++) await verify(anon, phoneFail, wrongOf(failCode));
+r = await verify(anon, phoneFail, failCode);
+check('после пяти промахов и верный код не принимается', r.status === 400 && /Слишком много попыток/.test(r.body.error), JSON.stringify(r.body));
+
+// Удаление аккаунта без пароля — кодом из SMS.
+r = await ph('/account/delete-code', { method: 'POST' });
+check('код для удаления', r.status === 200, `${r.status}`);
+const delCode = lastCode(phoneNew);
+r = await ph('/account', { method: 'DELETE', body: JSON.stringify({ code: wrongOf(delCode) }) });
+check('неверный код удаления — 400', r.status === 400, `${r.status}`);
+r = await ph('/account', { method: 'DELETE', body: JSON.stringify({ code: delCode }) });
+check('аккаунт по номеру удалён по коду', r.status === 200 && (await ph('/auth/me')).body.user === null, `${r.status}`);
+r = await oldie('/account/delete-code', { method: 'POST' });
+check('у аккаунта с паролем — удаление паролем, а не кодом', r.status === 400, `${r.status}`);
+
+// Галочка «находить меня по номеру» при регистрации.
+const phoneFindable = `+9965${tail}4`;
+const fin = makeClient();
+await start(fin, phoneFindable);
+r = await verify(fin, phoneFindable, lastCode(phoneFindable));
+r = await fin('/auth/phone/signup', { method: 'POST', body: JSON.stringify({ ticket: r.body.ticket, username: `fin_${stamp}`, displayName: 'Находимый', findable: true }) });
+check('регистрация с галочкой «находить по номеру»', r.status === 201 && (await fin('/account')).body.phoneFind === 'all', `${r.status}`);
+r = await oldie('/users/by-phone', { method: 'POST', body: JSON.stringify({ phones: [phoneFindable] }) });
+check('такого находят по номеру', r.body.users?.length === 1 && r.body.users[0].username === `fin_${stamp}`, JSON.stringify(r.body));
+
+// Вход по номеру, когда включён код из приложения: SMS — и ещё шесть цифр.
+r = await fin('/account/2fa/setup', { method: 'POST', body: '{}' });
+check('аккаунт без пароля подключает код без пароля', r.status === 200 && typeof r.body.secret === 'string', `${r.status} ${JSON.stringify(r.body)}`);
+const finSecret = r.body.secret;
+r = await fin('/account/2fa/enable', { method: 'POST', body: JSON.stringify({ code: totpCode(finSecret) }) });
+check('код включён — десять резервных кодов', r.status === 200 && r.body.backupCodes?.length === 10, `${r.status}`);
+const finAgain = makeClient();
+await new Promise((ok) => setTimeout(ok, RESEND_WAIT));
+await start(finAgain, phoneFindable);
+r = await verify(finAgain, phoneFindable, lastCode(phoneFindable));
+check('после SMS — шаг с кодом, сеанса ещё нет', r.body.status === 'two-factor' && typeof r.body.ticket === 'string'
+  && (await finAgain('/auth/me')).body.user === null, JSON.stringify(r.body));
+r = await finAgain('/auth/2fa', { method: 'POST', body: JSON.stringify({ ticket: r.body.ticket, code: totpCode(finSecret, 1) }) });
+check('код из приложения — и вход', r.status === 200 && r.body.user?.username === `fin_${stamp}` && (await finAgain('/auth/me')).body.user?.username === `fin_${stamp}`,
+  `${r.status} ${JSON.stringify(r.body)}`);
+fakeTwilio.close();
+
+console.log('\n— уведомление о новом входе —');
+const home = makeClient();
+const userHome = `home_${stamp}`;
+await legacySignUp(home, userHome, 'Домосед');
+const homeId = (await home('/auth/me')).body.user.id;
+r = await home('/notifications');
+check('подготовительный вход событий не оставил', r.body.notifications?.length === 0, JSON.stringify(r.body.notifications));
+
+const chromeWin = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36';
+r = await makeClient()('/auth/login', { method: 'POST', headers: { 'User-Agent': chromeWin }, body: JSON.stringify({ username: userHome, password: 'не тот' }) });
+check('неверный пароль — не вход', r.status === 401, `${r.status}`);
+r = await home('/notifications');
+check('неудачная попытка события не создаёт', r.body.notifications?.length === 0, JSON.stringify(r.body.notifications));
+
+const away = makeClient();
+r = await away('/auth/login', { method: 'POST', headers: { 'User-Agent': chromeWin }, body: JSON.stringify({ username: userHome, password: 'parol12345' }) });
+check('вход с другого устройства', r.status === 200, `${r.status}`);
+r = await home('/notifications');
+ev = r.body.notifications?.[0];
+check('событие «вход в аккаунт» с устройством', r.body.notifications?.length === 1 && ev?.kind === 'new_login' && ev.device === 'Chrome, Windows', JSON.stringify(r.body.notifications));
+check('автор события — сам владелец', ev?.actor?.id === homeId && ev.post === null && ev.chat === null, JSON.stringify(ev));
+check('событие непрочитано и видно в счётчике', r.body.unread === 1 && (await home('/badges')).body.notifications === 1, JSON.stringify(r.body.unread));
+r = await away('/notifications');
+check('новое устройство видит то же событие', r.body.notifications?.[0]?.kind === 'new_login', JSON.stringify(r.body.notifications));
+
+const phoneUa = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Firefox/131.0';
+await makeClient()('/auth/login', { method: 'POST', headers: { 'User-Agent': phoneUa }, body: JSON.stringify({ username: userHome, password: 'parol12345' }) });
+r = await home('/notifications');
+check('каждый вход — своё событие, новое сверху', r.body.notifications?.length === 2 && r.body.notifications[0].device === 'Firefox, Android', JSON.stringify(r.body.notifications?.map((x) => x.device)));
+r = await home('/account/sessions');
+check('все три сеанса видны в настройках', r.body.sessions?.length === 3, JSON.stringify(r.body.sessions?.length));
+
+console.log('\n— поиск по номеру и кому виден номер —');
+const fa = makeClient();
+const fb = makeClient();
+const userFa = `finda_${stamp}`;
+const userFb = `findb_${stamp}`;
+await legacySignUp(fa, userFa, 'Ищущий');
+await legacySignUp(fb, userFb, 'Искомая');
+// Номер привязывается кодом — это проверено выше; здесь его кладём прямо в базу.
+const phoneFb = `+9967${tail}1`;
+legacyDb.prepare('UPDATE users SET phone = ? WHERE username = ?').run(phoneFb, userFb);
+const byPhone = (client, phones) => client('/users/by-phone', { method: 'POST', body: JSON.stringify({ phones }) });
+const setPrivacy = (client, body) => client('/account/privacy', { method: 'PUT', body: JSON.stringify(body) });
+const found = (res) => (res.body.users ?? []).map((u) => u.username);
+
+r = await byPhone(guest, [phoneFb]);
+check('поиск по номеру — гостю 401', r.status === 401, `${r.status}`);
+r = await fa('/users/by-phone', { method: 'POST', body: JSON.stringify({ phones: phoneFb }) });
+check('номера не списком — 400', r.status === 400, `${r.status}`);
+r = await byPhone(fa, []);
+check('пустой список — 400', r.status === 400, `${r.status}`);
+r = await byPhone(fa, Array.from({ length: 51 }, (_, i) => `+99670000${String(i).padStart(4, '0')}`));
+check('больше 50 номеров за раз — 400', r.status === 400, `${r.status}`);
+r = await byPhone(fa, [996700000000]);
+check('номер числом, а не строкой — 400', r.status === 400, `${r.status}`);
+
+r = await fb('/account');
+check('по умолчанию: не находят и номер не виден', r.body.phoneFind === 'nobody' && r.body.phoneShow === 'nobody', JSON.stringify(r.body));
+r = await byPhone(fa, [phoneFb]);
+check('без разрешения — пусто, как будто номера нет', r.status === 200 && found(r).length === 0, JSON.stringify(r.body));
+
+r = await setPrivacy(fb, { phoneFind: 'friends' });
+check('неизвестное значение — 400', r.status === 400, `${r.status}`);
+r = await setPrivacy(fb, {});
+check('пустая настройка — 400', r.status === 400, `${r.status}`);
+await setPrivacy(fb, { lastSeen: 'follows' });
+r = await setPrivacy(fb, { phoneFind: 'all' });
+check('меняется только присланное', r.status === 200 && r.body.phoneFind === 'all' && r.body.lastSeen === 'follows' && r.body.phoneShow === 'nobody', JSON.stringify(r.body));
+await setPrivacy(fb, { lastSeen: 'all' });
+
+const pretty = `+996 (7${tail.slice(0, 2)}) ${tail.slice(2, 4)}-${tail.slice(4)}-1`;
+r = await byPhone(fa, ['не номер', pretty, phoneFb]);
+check('находит по номеру в любом написании, мусор пропускает, повтор схлопывает', found(r).join() === userFb, JSON.stringify(r.body));
+const hit = r.body.users?.[0];
+check('в ответе — номер в E.164 и подписка', hit?.phone === phoneFb && hit.followedByMe === false && hit.displayName === 'Искомая', JSON.stringify(hit));
+r = await byPhone(fb, [phoneFb]);
+check('себя по своему номеру не находит', found(r).length === 0, JSON.stringify(r.body));
+
+await setPrivacy(fb, { phoneFind: 'follows' });
+r = await byPhone(fa, [phoneFb]);
+check('«мои подписки»: чужому — пусто', found(r).length === 0, JSON.stringify(r.body));
+await fb(`/users/${userFa}/follow`, { method: 'PUT' });
+r = await byPhone(fa, [phoneFb]);
+check('«мои подписки»: тому, на кого подписана, — находит', found(r).join() === userFb, JSON.stringify(r.body));
+await fa(`/users/${userFb}/follow`, { method: 'PUT' });
+r = await byPhone(fa, [phoneFb]);
+check('подписка видна в ответе', r.body.users?.[0]?.followedByMe === true, JSON.stringify(r.body));
+
+// Номер в профиле.
+r = await fa(`/users/${userFb}`);
+check('номер в профиле по умолчанию скрыт', r.status === 200 && r.body.user.phone === null, JSON.stringify(r.body.user?.phone));
+r = await fb(`/users/${userFb}`);
+check('и в своём профиле не показан, раз никому не виден', r.body.user.phone === null, JSON.stringify(r.body.user?.phone));
+await setPrivacy(fb, { phoneShow: 'all' });
+r = await fa(`/users/${userFb}`);
+check('«все» — номер в профиле', r.body.user.phone === phoneFb, JSON.stringify(r.body.user?.phone));
+r = await guest(`/users/${userFb}`);
+check('гостю номер не виден никогда', r.status === 200 && r.body.user.phone === null, JSON.stringify(r.body.user?.phone));
+r = await fb(`/users/${userFb}`);
+check('свой номер в профиле — раз его видят другие', r.body.user.phone === phoneFb, JSON.stringify(r.body.user?.phone));
+await setPrivacy(fb, { phoneShow: 'follows' });
+r = await b(`/users/${userFb}`);
+check('«мои подписки»: чужому номер не виден', r.body.user.phone === null, JSON.stringify(r.body.user?.phone));
+r = await fa(`/users/${userFb}`);
+check('«мои подписки»: тому, на кого подписана, — виден', r.body.user.phone === phoneFb, JSON.stringify(r.body.user?.phone));
+r = await fb(`/users/${userFa}`);
+check('у кого номера нет — null', r.body.user.phone === null, JSON.stringify(r.body.user?.phone));
+
+// Блокировка сильнее любой настройки.
+await setPrivacy(fb, { phoneFind: 'all', phoneShow: 'all' });
+await fb(`/users/${userFa}/block`, { method: 'PUT' });
+r = await byPhone(fa, [phoneFb]);
+check('заблокированный не находит по номеру', found(r).length === 0, JSON.stringify(r.body));
+r = await fa(`/users/${userFb}`);
+check('и не видит номер в профиле', r.body.user.phone === null, JSON.stringify(r.body.user?.phone));
+r = await byPhone(fb, [phoneFb, `+9967${tail}9`]);
+check('незарегистрированный номер — просто пусто', r.status === 200 && found(r).length === 0, JSON.stringify(r.body));
+await fb(`/users/${userFa}/block`, { method: 'DELETE' });
+r = await byPhone(fa, [phoneFb]);
+check('после разблокировки — снова находит', found(r).join() === userFb, JSON.stringify(r.body));
+
+console.log('\n— черновики —');
+const dra = makeClient();
+const drb = makeClient();
+const drc = makeClient();
+const userDra = `drafta_${stamp}`;
+const userDrb = `draftb_${stamp}`;
+const userDrc = `draftc_${stamp}`;
+await legacySignUp(dra, userDra, 'Пишущая');
+await legacySignUp(drb, userDrb, 'Читающий');
+await legacySignUp(drc, userDrc, 'Третий');
+const getDraft = (client, kind, target) => client(`/drafts/${kind}/${target}`);
+const putDraft = (client, kind, target, body) =>
+  client(`/drafts/${kind}/${target}`, { method: 'PUT', body: JSON.stringify({ body }) });
+const draftCount = (kind, targetId) => legacyDb.prepare('SELECT COUNT(*) AS c FROM drafts WHERE kind = ? AND target_id = ?').get(kind, targetId).c;
+
+r = await getDraft(guest, 'dm', userDrb);
+check('черновик — гостю 401', r.status === 401, `${r.status}`);
+r = await getDraft(dra, 'dm', userDrb);
+check('черновика нет — null', r.status === 200 && r.body.draft === null, JSON.stringify(r.body));
+r = await getDraft(dra, 'dm', `net_takogo_${stamp}`);
+check('черновик несуществующему — 404', r.status === 404, `${r.status}`);
+r = await getDraft(dra, 'group', '1');
+check('неизвестный вид — 404', r.status === 404, `${r.status}`);
+
+await dmSend(dra, userDrb, { body: 'Начнём' });
+r = await putDraft(dra, 'dm', userDrb, 'Привет, как ');
+check('черновик сохранён как есть — с пробелом в конце', r.status === 200 && r.body.draft?.body === 'Привет, как ' && typeof r.body.draft.updatedAt === 'string', JSON.stringify(r.body));
+r = await getDraft(dra, 'dm', userDrb.toUpperCase());
+check('читается обратно (логин в любом регистре)', r.body.draft?.body === 'Привет, как ', JSON.stringify(r.body));
+r = await putDraft(dra, 'dm', userDrb, 'я'.repeat(1001));
+check('длиннее сообщения — 400', r.status === 400, `${r.status}`);
+r = await dra('/messages');
+const drRow = r.body.conversations?.find((c) => c.user.username === userDrb);
+check('в списке диалогов — черновик', drRow?.draft?.body === 'Привет, как ', JSON.stringify(drRow?.draft));
+r = await drb('/messages');
+check('собеседник чужого черновика не видит', r.body.conversations?.find((c) => c.user.username === userDra)?.draft === null, JSON.stringify(r.body.conversations?.map((c) => c.draft)));
+
+// Другое устройство того же человека узнаёт о черновике живым потоком.
+const dra2 = makeClient();
+await dra2('/auth/login', { method: 'POST', body: JSON.stringify({ username: userDra, password: 'parol12345' }) });
+const dra2Live = await listen(dra2);
+await dra2Live.waitFor((e) => e.t === 'ready');
+await putDraft(dra, 'dm', userDrb, 'Привет, как дела?');
+check('другое устройство получает толчок обновить список', Boolean(await dra2Live.waitFor((e) => e.t === 'list')), JSON.stringify(dra2Live.events));
+dra2Live.stop();
+r = await getDraft(dra2, 'dm', userDrb);
+check('и видит тот же черновик', r.body.draft?.body === 'Привет, как дела?', JSON.stringify(r.body));
+
+r = await dmSend(dra, userDrb, { sticker: 'plenka/hi' });
+r = await getDraft(dra, 'dm', userDrb);
+check('стикер черновик не трогает', r.body.draft?.body === 'Привет, как дела?', JSON.stringify(r.body));
+await dmSend(dra, userDrb, { body: 'Привет, как дела?' });
+r = await getDraft(dra, 'dm', userDrb);
+check('отправленный текст — больше не черновик', r.body.draft === null, JSON.stringify(r.body));
+await putDraft(dra, 'dm', userDrb, 'ещё');
+r = await putDraft(dra, 'dm', userDrb, '  \n ');
+check('пустой черновик — удалён', r.status === 200 && r.body.draft === null && (await getDraft(dra, 'dm', userDrb)).body.draft === null, JSON.stringify(r.body));
+r = await putDraft(dra, 'dm', userDra, 'заметка себе');
+check('черновик в «Избранном»', r.status === 200 && r.body.draft?.body === 'заметка себе', `${r.status}`);
+
+// Группа: черновик только у участника.
+r = await dra('/chats', { method: 'POST', body: JSON.stringify({ title: 'Черновики', members: [userDrb] }) });
+const drChat = r.body.chat.id;
+r = await putDraft(drc, 'chat', drChat, 'подсмотрю');
+check('в чужой группе черновика нет — 404', r.status === 404, `${r.status}`);
+r = await putDraft(dra, 'chat', 'abc', 'x');
+check('кривой id группы — 404', r.status === 404, `${r.status}`);
+await putDraft(dra, 'chat', drChat, 'В группу');
+await putDraft(drb, 'chat', drChat, 'Мой ответ');
+r = await dra('/chats');
+check('в списке групп — свой черновик', r.body.chats?.find((c) => c.id === drChat)?.draft?.body === 'В группу', JSON.stringify(r.body.chats?.map((c) => c.draft)));
+await dra(`/chats/${drChat}/messages`, { method: 'POST', body: JSON.stringify({ body: 'В группу' }) });
+check('сообщение в группу снимает только свой черновик', (await getDraft(dra, 'chat', drChat)).body.draft === null
+  && (await getDraft(drb, 'chat', drChat)).body.draft?.body === 'Мой ответ', '');
+await dra(`/chats/${drChat}/members/${userDrb}`, { method: 'DELETE' });
+r = await getDraft(drb, 'chat', drChat);
+check('исключённый из группы теряет и черновик', r.status === 404 && draftCount('chat', drChat) === 0, `${r.status} ${draftCount('chat', drChat)}`);
+await putDraft(dra, 'chat', drChat, 'последнее слово');
+await dra(`/chats/${drChat}`, { method: 'DELETE' });
+check('удалённая группа уносит черновики', draftCount('chat', drChat) === 0, `${draftCount('chat', drChat)}`);
+
+// Канал: черновик — только у владельца.
+const drHandle = `drafts_${stamp}`;
+r = await dra('/channels', { method: 'POST', body: JSON.stringify({ title: 'Черновой канал', handle: drHandle }) });
+const drChannelId = r.body.channel.id;
+await drb(`/channels/${drHandle}/subscribe`, { method: 'PUT' });
+r = await putDraft(drb, 'channel', drHandle, 'не мой канал');
+check('в чужом канале черновика нет — 404', r.status === 404, `${r.status}`);
+r = await putDraft(dra, 'channel', `@${drHandle.toUpperCase()}`, 'Длинная публикация '.repeat(100));
+check('черновик публикации — до 4000 знаков', r.status === 200 && r.body.draft?.body.length === 1900, `${r.status}`);
+r = await dra('/channels');
+check('в списке каналов — черновик', r.body.channels?.find((c) => c.handle === drHandle)?.draft?.body.startsWith('Длинная'), '');
+await dra(`/channels/${drHandle}/posts`, { method: 'POST', body: JSON.stringify({ body: 'Опубликовано' }) });
+check('публикация снимает черновик', (await getDraft(dra, 'channel', drHandle)).body.draft === null, '');
+await putDraft(dra, 'channel', drHandle, 'не успею');
+await dra(`/channels/${drHandle}`, { method: 'DELETE' });
+check('удалённый канал уносит черновик', draftCount('channel', drChannelId) === 0, `${draftCount('channel', drChannelId)}`);
+
+// Удаление аккаунта: его черновики — каскадом, чужие ему — руками.
+const drcId = (await drc('/auth/me')).body.user.id;
+await dmSend(dra, userDrc, { body: 'Привет' });
+await putDraft(dra, 'dm', userDrc, 'Не успела дописать');
+await putDraft(drc, 'dm', userDra, 'И я');
+await drc('/account', { method: 'DELETE', body: JSON.stringify({ password: 'parol12345' }) });
+check('удалённый аккаунт уносит и свои черновики, и чужие ему', draftCount('dm', drcId) === 0
+  && legacyDb.prepare('SELECT COUNT(*) AS c FROM drafts WHERE user_id = ?').get(drcId).c === 0, '');
+
+console.log('\n— ссылки-приглашения в группу —');
+const ia = makeClient();
+const ib = makeClient();
+const ic = makeClient();
+const idd = makeClient();
+const userIa = `inva_${stamp}`;
+const userIb = `invb_${stamp}`;
+const userIc = `invc_${stamp}`;
+const userId_ = `invd_${stamp}`;
+await legacySignUp(ia, userIa, 'Хозяйка');
+await legacySignUp(ib, userIb, 'Участник');
+await legacySignUp(ic, userIc, 'Новенький');
+await legacySignUp(idd, userId_, 'Недруг');
+r = await ia('/chats', { method: 'POST', body: JSON.stringify({ title: 'По ссылке', members: [userIb] }) });
+const invChat = r.body.chat;
+check('у новой группы ссылки нет', invChat?.invite === null, JSON.stringify(invChat));
+await ia(`/chats/${invChat.id}/messages`, { method: 'POST', body: JSON.stringify({ body: 'Старое сообщение' }) });
+await ib(`/chats/${invChat.id}/messages`, { method: 'POST', body: JSON.stringify({ body: 'И ещё одно' }) });
+
+r = await ib(`/chats/${invChat.id}/invite`, { method: 'POST' });
+check('ссылку создаёт только владелец — 403', r.status === 403, `${r.status}`);
+r = await ic(`/chats/${invChat.id}/invite`, { method: 'POST' });
+check('не участник — 404', r.status === 404, `${r.status}`);
+r = await ia(`/chats/${invChat.id}/invite`, { method: 'POST' });
+const token1 = r.body.invite;
+check('владелец создал ссылку — случайный код', r.status === 200 && /^[A-Za-z0-9_-]{22}$/.test(token1 ?? ''), JSON.stringify(r.body));
+r = await ib(`/chats/${invChat.id}`);
+check('ссылку видит любой участник', r.body.chat?.invite === token1, JSON.stringify(r.body.chat?.invite));
+
+r = await guest(`/chats/join/${token1}`);
+check('приглашение — гостю 401', r.status === 401, `${r.status}`);
+r = await ic('/chats/join/nesushchestvuyushchiy_kod_123');
+check('выдуманный код — 404', r.status === 404, `${r.status}`);
+r = await ic('/chats/join/a');
+check('короткий код — 404', r.status === 404, `${r.status}`);
+r = await ic(`/chats/join/${token1}`);
+check('по ссылке видно название и состав, но не переписку', r.status === 200 && r.body.chat?.title === 'По ссылке' && r.body.chat.memberCount === 2
+  && r.body.chat.members.length === 2 && r.body.member === false && !('messages' in r.body.chat), JSON.stringify(r.body));
+r = await ic(`/chats/${invChat.id}/messages`);
+check('до вступления переписка закрыта', r.status === 404, `${r.status}`);
+
+const iaLive = await listen(ia);
+await iaLive.waitFor((e) => e.t === 'ready');
+r = await ic(`/chats/join/${token1}`, { method: 'POST' });
+check('вступил по ссылке — 201 и чат', r.status === 201 && r.body.chat?.id === invChat.id && r.body.chat.memberCount === 3, `${r.status} ${JSON.stringify(r.body)}`);
+check('участники узнают о новичке живым потоком', Boolean(await iaLive.waitFor((e) => e.t === 'chat' && e.id === invChat.id)), JSON.stringify(iaLive.events));
+iaLive.stop();
+r = await ic('/chats');
+const icRow = r.body.chats?.find((c) => c.id === invChat.id);
+check('чат в списке, старое не падает непрочитанным', icRow && icRow.unread === 0, JSON.stringify(icRow?.unread));
+r = await ic(`/chats/${invChat.id}/messages`);
+check('история видна после вступления', r.status === 200 && r.body.messages?.length === 2, `${r.status}`);
+r = await ic(`/chats/join/${token1}`, { method: 'POST' });
+check('повторный щелчок — 200, без второй строки', r.status === 200 && r.body.chat?.memberCount === 3, `${r.status}`);
+r = await ic(`/chats/join/${token1}`);
+check('в приглашении видно, что уже участник', r.body.member === true, JSON.stringify(r.body.member));
+await ib(`/chats/${invChat.id}/messages`, { method: 'POST', body: JSON.stringify({ body: 'Добро пожаловать' }) });
+r = await ic('/chats');
+check('новое после вступления — непрочитанное', r.body.chats?.find((c) => c.id === invChat.id)?.unread === 1, '');
+
+r = await ia(`/chats/${invChat.id}/invite`, { method: 'POST' });
+const token2 = r.body.invite;
+check('сменить ссылку — новый код', token2 && token2 !== token1, '');
+r = await idd(`/chats/join/${token1}`);
+check('старая ссылка после смены — 404', r.status === 404, `${r.status}`);
+await idd(`/users/${userIa}/block`, { method: 'PUT' });
+r = await idd(`/chats/join/${token2}`, { method: 'POST' });
+check('в блокировке с владельцем — не вступить', r.status === 403, `${r.status}`);
+await idd(`/users/${userIa}/block`, { method: 'DELETE' });
+
+r = await ib(`/chats/${invChat.id}/invite`, { method: 'DELETE' });
+check('отключить ссылку может только владелец', r.status === 403, `${r.status}`);
+r = await ia(`/chats/${invChat.id}/invite`, { method: 'DELETE' });
+check('ссылка отключена', r.status === 200 && r.body.invite === null && (await ia(`/chats/${invChat.id}`)).body.chat.invite === null, `${r.status}`);
+r = await idd(`/chats/join/${token2}`, { method: 'POST' });
+check('по отключённой ссылке не вступить', r.status === 404, `${r.status}`);
+
+console.log('\n— администраторы, медленный режим, «пишут только администраторы» —');
+const ga = makeClient();
+const gb = makeClient();
+const gc = makeClient();
+const gd = makeClient();
+const userGa = `grpa_${stamp}`;
+const userGb = `grpb_${stamp}`;
+const userGc = `grpc_${stamp}`;
+const userGd = `grpd_${stamp}`;
+await legacySignUp(ga, userGa, 'Владелица');
+await legacySignUp(gb, userGb, 'Админ');
+await legacySignUp(gc, userGc, 'Участница');
+await legacySignUp(gd, userGd, 'Лишний');
+r = await ga('/chats', { method: 'POST', body: JSON.stringify({ title: 'Порядок', members: [userGb, userGc, userGd] }) });
+const grp = r.body.chat;
+const roleIn = (chat, username) => chat?.members?.find((m) => m.username === username)?.role;
+check('новая группа: владелец и участники, порядок выключен', grp?.myRole === 'owner' && roleIn(grp, userGa) === 'owner' && roleIn(grp, userGb) === 'member'
+  && grp.slowMode === 0 && grp.adminsOnly === false && grp.nextPostAt === null, JSON.stringify({ myRole: grp?.myRole, slow: grp?.slowMode }));
+const gpost = (client, body) => client(`/chats/${grp.id}/messages`, { method: 'POST', body: JSON.stringify({ body }) });
+const gpatch = (client, body) => client(`/chats/${grp.id}`, { method: 'PATCH', body: JSON.stringify(body) });
+
+r = await gb(`/chats/${grp.id}/admins/${userGc}`, { method: 'PUT' });
+check('назначать администраторов может только владелец', r.status === 403, `${r.status}`);
+r = await ga(`/chats/${grp.id}/admins/net_takogo_${stamp}`, { method: 'PUT' });
+check('не участник — 404', r.status === 404, `${r.status}`);
+r = await ga(`/chats/${grp.id}/admins/${userGa}`, { method: 'PUT' });
+check('владельца в администраторы — 400', r.status === 400, `${r.status}`);
+r = await ga(`/chats/${grp.id}/admins/${userGb}`, { method: 'PUT' });
+check('владелец назначил администратора', r.status === 200 && roleIn(r.body.chat, userGb) === 'admin', JSON.stringify(r.body.chat?.members?.map((m) => m.role)));
+r = await gb(`/chats/${grp.id}`);
+check('администратор видит свою роль', r.body.chat?.myRole === 'admin', JSON.stringify(r.body.chat?.myRole));
+
+r = await gpatch(gc, { title: 'Захват' });
+check('участник группу не меняет — 403', r.status === 403, `${r.status}`);
+r = await gpatch(gb, { title: 'Порядок и тишина' });
+check('администратор переименовал', r.status === 200 && r.body.chat?.title === 'Порядок и тишина', `${r.status}`);
+r = await gpatch(gb, { slowMode: 7 });
+check('медленный режим не из списка — 400', r.status === 400, `${r.status}`);
+r = await gpatch(gb, { adminsOnly: 'да' });
+check('adminsOnly не да/нет — 400', r.status === 400, `${r.status}`);
+r = await gpatch(gb, {});
+check('пустая правка — 400', r.status === 400, `${r.status}`);
+r = await gpatch(gb, { slowMode: 30 });
+check('медленный режим включён', r.status === 200 && r.body.chat?.slowMode === 30 && r.body.chat.title === 'Порядок и тишина', `${r.status}`);
+
+r = await gpost(gc, 'Первое');
+const gcFirst = r.body.message;
+check('участник пишет в медленном режиме', r.status === 201, `${r.status}`);
+r = await gpost(gc, 'Второе сразу');
+check('второе сразу — 429 с временем ожидания', r.status === 429 && /Медленный режим: следующее сообщение — через \d+ с/.test(r.body.error ?? ''), `${r.status} ${r.body.error}`);
+r = await gc(`/chats/${grp.id}`);
+check('в чате видно, когда можно снова', Date.parse(r.body.chat?.nextPostAt ?? '') > Date.now(), JSON.stringify(r.body.chat?.nextPostAt));
+r = await gc('/chats');
+check('и в списке чатов тоже', Date.parse(r.body.chats?.find((c) => c.id === grp.id)?.nextPostAt ?? '') > Date.now(), '');
+r = await gc(`/chats/${grp.id}/messages`, { method: 'POST', body: JSON.stringify({ sticker: 'plenka/hi' }) });
+check('стикер медленный режим тоже не обходит', r.status === 429, `${r.status}`);
+r = await gc('/scheduled', { method: 'POST', body: JSON.stringify({ kind: 'chat', target: grp.id, body: 'потом', sendAt: new Date(Date.now() + 3_600_000).toISOString() }) });
+check('в медленном режиме участнику не отложить', r.status === 403, `${r.status}`);
+r = await gpost(gb, 'Админ раз');
+const gbMsg = r.body.message;
+const r2 = await gpost(gb, 'Админ два');
+check('администратора медленный режим не касается', r.status === 201 && r2.status === 201, `${r.status} ${r2.status}`);
+r = await gpost(ga, 'Владелица');
+const gaMsg = r.body.message;
+check('владельца тоже', r.status === 201 && (await gb(`/chats/${grp.id}`)).body.chat.nextPostAt === null, `${r.status}`);
+await gpatch(ga, { slowMode: 0 });
+r = await gpost(gc, 'Режим выключили');
+check('выключили — пишет сразу', r.status === 201, `${r.status}`);
+
+r = await gpatch(gb, { adminsOnly: true });
+check('«пишут только администраторы» включено', r.status === 200 && r.body.chat?.adminsOnly === true, `${r.status}`);
+r = await gpost(gc, 'Можно?');
+check('участнику писать нельзя — 403', r.status === 403 && /только администраторы/.test(r.body.error ?? ''), `${r.status}`);
+r = await gc(`/chats/${grp.id}/messages/${gbMsg.id}/reaction`, { method: 'PUT', body: JSON.stringify({ emoji: '👍' }) });
+check('реакции участникам остаются', r.status === 200, `${r.status}`);
+r = await gpost(gb, 'Объявление');
+check('администратор пишет', r.status === 201, `${r.status}`);
+await gpatch(ga, { adminsOnly: false });
+
+r = await gc(`/chats/${grp.id}/messages/${gbMsg.id}`, { method: 'DELETE' });
+check('участник чужое не удаляет', r.status === 403, `${r.status}`);
+r = await gb(`/chats/${grp.id}/messages/${gaMsg.id}`, { method: 'DELETE' });
+check('администратор не удаляет сообщение владельца', r.status === 403, `${r.status}`);
+r = await gb(`/chats/${grp.id}/messages/${gcFirst.id}`, { method: 'DELETE' });
+check('администратор удаляет сообщение участника', r.status === 200, `${r.status}`);
+r = await ga(`/chats/${grp.id}/messages/${gbMsg.id}`, { method: 'DELETE' });
+check('владелец удаляет и сообщение администратора', r.status === 200, `${r.status}`);
+
+r = await gc(`/chats/${grp.id}/messages/${gaMsg.id}/pin`, { method: 'PUT' });
+check('участник не закрепляет', r.status === 403, `${r.status}`);
+r = await gb(`/chats/${grp.id}/messages/${gaMsg.id}/pin`, { method: 'PUT' });
+check('администратор закрепляет', r.status === 200 && r.body.pinned?.id === gaMsg.id, `${r.status}`);
+r = await gb(`/chats/${grp.id}/invite`, { method: 'POST' });
+check('администратор управляет ссылкой-приглашением', r.status === 200 && typeof r.body.invite === 'string', `${r.status}`);
+
+await ga(`/chats/${grp.id}/admins/${userGc}`, { method: 'PUT' });
+r = await gb(`/chats/${grp.id}/members/${userGc}`, { method: 'DELETE' });
+check('администратор не убирает другого администратора', r.status === 403, `${r.status}`);
+r = await gb(`/chats/${grp.id}/members/${userGa}`, { method: 'DELETE' });
+check('и владельца', r.status === 403, `${r.status}`);
+r = await gb(`/chats/${grp.id}/members/${userGd}`, { method: 'DELETE' });
+check('администратор убирает обычного участника', r.status === 200, `${r.status}`);
+r = await ga(`/chats/${grp.id}/admins/${userGc}`, { method: 'DELETE' });
+check('владелец снял администратора', r.status === 200 && roleIn(r.body.chat, userGc) === 'member', JSON.stringify(r.body.chat?.members?.map((m) => m.role)));
+r = await gb(`/chats/${grp.id}`, { method: 'DELETE' });
+check('удалить группу может только владелец', r.status === 403, `${r.status}`);
+
+r = await ga(`/chats/${grp.id}/members/${userGa}`, { method: 'DELETE' });
+r = await gb(`/chats/${grp.id}`);
+check('ушёл владелец — группа переходит администратору', r.body.chat?.ownerId !== undefined && r.body.chat.myRole === 'owner'
+  && roleIn(r.body.chat, userGb) === 'owner' && roleIn(r.body.chat, userGc) === 'member', JSON.stringify(r.body.chat?.members?.map((m) => [m.username, m.role])));
+
+console.log('\n— кто прочитал в группе —');
+const ra = makeClient();
+const rb = makeClient();
+const rc = makeClient();
+const rd = makeClient();
+const userRa = `rdra_${stamp}`;
+const userRb = `rdrb_${stamp}`;
+const userRc = `rdrc_${stamp}`;
+const userRd = `rdrd_${stamp}`;
+await legacySignUp(ra, userRa, 'Автор');
+await legacySignUp(rb, userRb, 'Быстрый');
+await legacySignUp(rc, userRc, 'Медленный');
+await legacySignUp(rd, userRd, 'Скрытый');
+r = await ra('/chats', { method: 'POST', body: JSON.stringify({ title: 'Читатели', members: [userRb, userRc, userRd] }) });
+const rchat = r.body.chat.id;
+r = await ra(`/chats/${rchat}/messages`, { method: 'POST', body: JSON.stringify({ body: 'Все прочитали?' }) });
+const rmsg = r.body.message.id;
+const readers = (client, mid = rmsg) => client(`/chats/${rchat}/messages/${mid}/readers`);
+const names = (list) => (list ?? []).map((u) => u.username).sort().join(',');
+
+r = await readers(ra);
+check('сразу после отправки — никто не прочитал', r.status === 200 && r.body.read?.length === 0 && names(r.body.unread) === [userRb, userRc, userRd].sort().join(','), JSON.stringify(r.body));
+await rb(`/chats/${rchat}/read`, { method: 'PUT' });
+r = await readers(ra);
+check('прочитал — в списке прочитавших', names(r.body.read) === userRb && names(r.body.unread) === [userRc, userRd].sort().join(','), JSON.stringify({ read: names(r.body.read), unread: names(r.body.unread) }));
+check('автора в списках нет', ![...r.body.read, ...r.body.unread].some((u) => u.username === userRa), '');
+r = await readers(rb);
+check('чужое сообщение — 403', r.status === 403, `${r.status}`);
+r = await readers(ra, 999999);
+check('несуществующее сообщение — 404', r.status === 404, `${r.status}`);
+r = await readers(makeClient());
+check('гостю — 401', r.status === 401, `${r.status}`);
+await rd(`/users/${userRa}/block`, { method: 'PUT' });
+await rd(`/chats/${rchat}/read`, { method: 'PUT' });
+r = await readers(ra);
+check('с кем автор в блокировке — нет ни в одном списке', ![...r.body.read, ...r.body.unread].some((u) => u.username === userRd), JSON.stringify(r.body));
+r = await ra(`/chats/${rchat}/messages`, { method: 'POST', body: JSON.stringify({ body: 'Второе' }) });
+const rmsg2 = r.body.message.id;
+await rc(`/chats/${rchat}/read`, { method: 'PUT' });
+r = await readers(ra, rmsg2);
+check('ватерлиния: у второго — только тот, кто зашёл после него', names(r.body.read) === userRc, JSON.stringify({ read: names(r.body.read) }));
+r = await readers(ra);
+check('у первого теперь оба', names(r.body.read) === [userRb, userRc].sort().join(','), JSON.stringify({ read: names(r.body.read) }));
+
+console.log('\n— предпросмотр ссылок —');
+// Поддельный сайт на 127.0.0.1: сервер поднят с LINK_PREVIEW_ALLOW_LOOPBACK=1
+// (см. README, «Тесты»), и только петля ему открыта — остальные частные адреса
+// закрыты и в этом режиме, это проверяется ниже.
+const SITE_PNG = Buffer.from('89504e470d0a1a0a0000000d4948445200000001000000010806000000'
+  + '1f15c4890000000d49444154789c6360000002000154a24f5d0000000049454e44ae426082', 'hex');
+const siteHits = {};
+const site = createServer((req, res) => {
+  siteHits[req.url] = (siteHits[req.url] ?? 0) + 1;
+  const html = (body) => res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(body);
+  switch (req.url) {
+    case '/':
+      return html('<html><head><meta property="og:title" content="Плёнка &amp; свет"><meta property="og:description" content="Заметки о проявке">'
+        + '<meta property="og:site_name" content="Заметки"><meta property="og:image" content="/pic.png"></head><body>…</body></html>');
+    case '/cp1251':
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      return res.end(Buffer.concat([Buffer.from('<meta charset="windows-1251"><title>'), Buffer.from([0xcf, 0xf0, 0xee, 0xff, 0xe2, 0xea, 0xe0]), Buffer.from('</title>')]));
+    case '/redirect':
+      return res.writeHead(302, { Location: '/' }).end();
+    case '/loop':
+      return res.writeHead(302, { Location: '/loop' }).end();
+    case '/to-metadata':
+      return res.writeHead(302, { Location: 'http://169.254.169.254/latest/meta-data' }).end();
+    case '/json':
+      return res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"title":"нет"}');
+    case '/svg-page':
+      return html('<meta property="og:title" content="С картинкой-SVG"><meta property="og:image" content="/evil.svg">');
+    case '/evil.svg':
+      return res.writeHead(200, { 'Content-Type': 'image/svg+xml' }).end('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
+    case '/pic.png':
+      return res.writeHead(200, { 'Content-Type': 'image/png' }).end(SITE_PNG);
+    default:
+      return res.writeHead(404).end();
+  }
+});
+await new Promise((resolve) => site.listen(0, '127.0.0.1', resolve));
+const siteBase = `http://127.0.0.1:${site.address().port}`;
+const lpa = makeClient();
+const lpb = makeClient();
+await legacySignUp(lpa, `lpva_${stamp}`, 'Смотрящая');
+await legacySignUp(lpb, `lpvb_${stamp}`, 'Второй');
+const preview = (client, url) => client(`/link-preview?url=${encodeURIComponent(url)}`);
+
+r = await preview(guest, `${siteBase}/`);
+check('предпросмотр — гостю 401', r.status === 401, `${r.status}`);
+r = await preview(lpa, 'ftp://example.com/');
+check('не http(s) — 400', r.status === 400, `${r.status}`);
+r = await preview(lpa, 'http://user:pass@example.com/');
+check('с логином в адресе — 400', r.status === 400, `${r.status}`);
+for (const [name, url] of [
+  ['облачные метаданные', 'http://169.254.169.254/latest/meta-data'],
+  ['частная сеть', 'http://10.0.0.1/'],
+  ['IPv4 внутри IPv6', 'http://[::ffff:192.168.0.1]/'],
+]) {
+  const started = Date.now();
+  r = await preview(lpa, url);
+  check(`закрыто: ${name} — пусто и сразу`, r.status === 200 && r.body.preview === null && Date.now() - started < 2000, `${r.status} ${Date.now() - started}ms`);
+}
+
+r = await preview(lpa, `${siteBase}/#якорь`);
+const pv = r.body.preview;
+check('Open Graph разобран: заголовок, описание, сайт', r.status === 200 && pv?.title === 'Плёнка & свет' && pv.description === 'Заметки о проявке' && pv.siteName === 'Заметки' && pv.url === `${siteBase}/`, JSON.stringify(r.body));
+check('картинка — через наш сервер', pv?.image === `/api/link-preview/image?u=${encodeURIComponent(`${siteBase}/pic.png`)}`, JSON.stringify(pv?.image));
+await preview(lpb, `${siteBase}/`);
+check('повтор берётся из кэша, сайт не дёргается', siteHits['/'] === 1, JSON.stringify(siteHits));
+const img = await lpa.raw(pv.image);
+const imgBody = Buffer.from(await img.arrayBuffer());
+check('картинка отдаётся: png, те же байты, кэш у браузера', img.status === 200 && img.headers.get('content-type') === 'image/png'
+  && imgBody.equals(SITE_PNG) && /private/.test(img.headers.get('cache-control') ?? ''), `${img.status} ${img.headers.get('content-type')}`);
+r = await lpa.raw(`/api/link-preview/image?u=${encodeURIComponent(`${siteBase}/pic.png?other=1`)}`);
+check('картинка не из превью — 404: это не открытый прокси', r.status === 404, `${r.status}`);
+r = await guest.raw(pv.image);
+check('картинка — гостю 401', r.status === 401, `${r.status}`);
+
+r = await preview(lpa, `${siteBase}/cp1251`);
+check('страница в windows-1251 — заголовок по-русски', r.body.preview?.title === 'Проявка', JSON.stringify(r.body));
+r = await preview(lpa, `${siteBase}/redirect`);
+check('переадресация на тот же сайт — превью конечной страницы', r.body.preview?.title === 'Плёнка & свет', JSON.stringify(r.body));
+r = await preview(lpa, `${siteBase}/loop`);
+check('бесконечная переадресация — пусто', r.status === 200 && r.body.preview === null, JSON.stringify(r.body));
+r = await preview(lpa, `${siteBase}/to-metadata`);
+check('переадресация на закрытый адрес — пусто', r.status === 200 && r.body.preview === null, JSON.stringify(r.body));
+r = await preview(lpa, `${siteBase}/json`);
+check('не HTML — пусто', r.body.preview === null, JSON.stringify(r.body));
+r = await preview(lpa, `${siteBase}/svg-page`);
+const svgImg = r.body.preview?.image;
+r = svgImg ? await lpa.raw(svgImg) : { status: 0 };
+check('SVG через прокси не отдаётся', r.status === 404, `${r.status}`);
+site.close();
+
+console.log('\n— альбомы —');
+const aa = makeClient();
+const ab = makeClient();
+const ac = makeClient();
+const userAa = `alba_${stamp}`;
+const userAb = `albb_${stamp}`;
+const userAc = `albc_${stamp}`;
+await legacySignUp(aa, userAa, 'Фотограф');
+await legacySignUp(ab, userAb, 'Зритель');
+await legacySignUp(ac, userAc, 'Третий');
+const album1 = `alb${stamp}one`;
+r = await dmPost(aa, userAb, withFile(PNG, '1.png', 'image/png', { album: album1, body: 'Три кадра' }));
+const al1 = r.body.message;
+check('первое фото альбома — с подписью и кодом альбома', r.status === 201 && al1?.albumId === album1 && al1.body === 'Три кадра', `${r.status} ${JSON.stringify(r.body)}`);
+r = await dmPost(aa, userAb, withFile(PNG, '2.png', 'image/png', { album: album1 }));
+const r3 = await dmPost(aa, userAb, withFile(PNG, '3.png', 'image/png', { album: album1 }));
+check('следующие снимки — в тот же альбом', r.status === 201 && r3.status === 201 && r3.body.message?.albumId === album1, `${r.status} ${r3.status}`);
+r = await ab(`/messages/${userAa}`);
+check('собеседник видит три сообщения с общим альбомом', r.body.messages?.filter((m) => m.albumId === album1).length === 3, '');
+r = await dmPost(aa, userAb, withFile(PDF, 'doc.pdf', 'application/pdf', { album: album1 }));
+check('документ в альбом — 400', r.status === 400 && /только фото и видео/.test(r.body.error ?? ''), `${r.status} ${r.body.error}`);
+r = await dmPost(aa, userAb, withFile(PNG, 'x.png', 'image/png', { album: 'кривой код' }));
+check('кривой код альбома — 400', r.status === 400, `${r.status}`);
+r = await dmPost(ab, userAa, withFile(PNG, 'hijack.png', 'image/png', { album: album1 }));
+check('в чужой альбом не подклеить — 400', r.status === 400 && /Альбом не найден/.test(r.body.error ?? ''), `${r.status} ${r.body.error}`);
+r = await dmPost(aa, userAc, withFile(PNG, 'elsewhere.png', 'image/png', { album: album1 }));
+check('в альбом из другой переписки — тоже 400', r.status === 400, `${r.status}`);
+const album2 = `alb${stamp}ten`;
+for (let i = 0; i < 10; i++) await dmPost(aa, userAc, withFile(PNG, `${i}.png`, 'image/png', { album: album2 }));
+r = await dmPost(aa, userAc, withFile(PNG, '11.png', 'image/png', { album: album2 }));
+check('одиннадцатый снимок — 400: в альбоме не больше десяти', r.status === 400 && /не больше 10/.test(r.body.error ?? ''), `${r.status} ${r.body.error}`);
+r = await aa(`/messages/${userAb}/${al1.id}`, { method: 'DELETE' });
+r = await ab(`/messages/${userAa}`);
+check('снимок альбома удаляется отдельно', r.body.messages?.filter((m) => m.albumId === album1).length === 2, '');
+
+// Группа: альбом в медленном режиме — одно сообщение.
+r = await aa('/chats', { method: 'POST', body: JSON.stringify({ title: 'Альбомы', members: [userAb, userAc] }) });
+const achat = r.body.chat.id;
+await aa(`/chats/${achat}`, { method: 'PATCH', body: JSON.stringify({ slowMode: 60 }) });
+const album3 = `alb${stamp}grp`;
+r = await chatPost(ab, achat, withFile(PNG, 'g1.png', 'image/png', { album: album3, body: 'Из похода' }));
+const g2 = await chatPost(ab, achat, withFile(PNG, 'g2.png', 'image/png', { album: album3 }));
+check('альбом в медленном режиме уходит целиком', r.status === 201 && g2.status === 201 && g2.body.message?.albumId === album3, `${r.status} ${g2.status} ${g2.body.error}`);
+r = await chatPost(ab, achat, withFile(PNG, 'g3.png', 'image/png', { album: `alb${stamp}new` }));
+check('новый альбом сразу после — медленный режим держит', r.status === 429, `${r.status}`);
+r = await chatPost(ac, achat, withFile(PNG, 'g4.png', 'image/png', { album: album3 }));
+check('чужой альбом в группе не продолжить', r.status === 400, `${r.status}`);
+r = await ac(`/chats/${achat}/messages`);
+check('участники видят альбом в группе', r.body.messages?.filter((m) => m.albumId === album3).length === 2, '');
+
+// Канал: альбом публикаций — те же правила.
+const chAlbHandle = `albch_${stamp}`.slice(0, 32);
+await aa('/channels', { method: 'POST', body: JSON.stringify({ title: 'Фотоканал', handle: chAlbHandle }) });
+await ab(`/channels/${chAlbHandle}/subscription`, { method: 'PUT' });
+const albPublish = (client, fd) => client(`/channels/${chAlbHandle}/posts`, { method: 'POST', body: fd });
+const album4 = `alb${stamp}chn`;
+r = await albPublish(aa, withFile(PNG, 'c1.png', 'image/png', { album: album4, body: 'Репортаж' }));
+const albC2 = await albPublish(aa, withFile(PNG, 'albC2.png', 'image/png', { album: album4 }));
+const albC3 = await albPublish(aa, withFile(PNG, 'albC3.png', 'image/png', { album: album4 }));
+check('альбом в канале: три публикации с общим кодом', r.status === 201 && r.body.post?.albumId === album4 && albC3.body.post?.albumId === album4 && albC2.status === 201,
+  `${r.status} ${albC2.status} ${JSON.stringify(r.body)}`);
+const chAlb = [r.body.post, albC2.body.post, albC3.body.post];
+r = await albPublish(aa, withFile(PDF, 'c.pdf', 'application/pdf', { album: album4 }));
+check('документ в альбом канала — 400', r.status === 400, `${r.status}`);
+const chAlbOther = `albcx_${stamp}`.slice(0, 32);
+await aa('/channels', { method: 'POST', body: JSON.stringify({ title: 'Второй фотоканал', handle: chAlbOther }) });
+r = await aa(`/channels/${chAlbOther}/posts`, { method: 'POST', body: withFile(PNG, 'c4.png', 'image/png', { album: album4 }) });
+check('альбом другого канала не продолжить — 400', r.status === 400 && /Альбом не найден/.test(r.body.error ?? ''), `${r.status} ${r.body.error}`);
+r = await ab(`/channels/${chAlbHandle}/posts`);
+check('подписчик видит альбом канала', r.body.posts?.filter((x) => x.albumId === album4).length === 3, '');
+
+// Пересылка альбома целиком: те же пересылки с новым общим кодом.
+const fwdAlbum = `alb${stamp}fwd`;
+const fwdOne = (client, to, id, album) =>
+  client(`/messages/${to}`, { method: 'POST', body: JSON.stringify({ forward: { from: 'channel', id }, album }) });
+const fw = [];
+for (const post of chAlb) fw.push(await fwdOne(ab, userAc, post.id, fwdAlbum));
+check('альбом канала переслан целиком — новый общий код, подпись и «из канала»',
+  fw.every((x) => x.status === 201 && x.body.message?.albumId === fwdAlbum && x.body.message.forwardedFrom?.handle === chAlbHandle)
+  && fw[0].body.message.body === 'Репортаж' && fw[1].body.message.attachment?.kind === 'image',
+  JSON.stringify(fw.map((x) => [x.status, x.body.message?.albumId, x.body.error])));
+r = await ac(`/messages/${userAb}`);
+check('получатель видит пересланный альбом одной группой', r.body.messages?.filter((m) => m.albumId === fwdAlbum).length === 3, '');
+r = await fwdOne(ab, userAc, chAlb[0].id, 'кривой код');
+check('кривой код у пересылки — 400', r.status === 400, `${r.status}`);
+r = await fwdOne(ac, userAb, chAlb[1].id, fwdAlbum);
+check('пересылкой в чужой альбом не подклеить — 400', r.status === 400 && /Альбом не найден/.test(r.body.error ?? ''), `${r.status} ${r.body.error}`);
+const fwdText = `alb${stamp}txt`;
+r = await ab(`/messages/${userAc}`, { method: 'POST', body: JSON.stringify({ body: 'Просто текст' }) });
+r = await ab(`/messages/${userAa}`, { method: 'POST', body: JSON.stringify({ forward: { from: 'dm', id: r.body.message.id }, album: fwdText }) });
+check('текст альбомом не переслать — 400', r.status === 400 && /только фото и видео/.test(r.body.error ?? ''), `${r.status} ${r.body.error}`);
+
+// В группу с медленным режимом пересланный альбом уходит целиком, как и отправленный.
+const fwdGroup = `alb${stamp}fgr`;
+const gf = [];
+for (const post of chAlb) {
+  gf.push(await ac(`/chats/${achat}/messages`, { method: 'POST', body: JSON.stringify({ forward: { from: 'channel', id: post.id }, album: fwdGroup }) }));
+}
+check('пересылка альбома в группу с медленным режимом — целиком', gf.every((x) => x.status === 201 && x.body.message?.albumId === fwdGroup),
+  JSON.stringify(gf.map((x) => [x.status, x.body.error])));
+
+console.log('\n— смена логина —');
+const un = makeClient();
+const uo = makeClient();
+const renOld = `uname_${stamp}`;
+const renOther = `uother_${stamp}`;
+const renNew = `unew_${stamp}`;
+await legacySignUp(un, renOld, 'Меняющий');
+await legacySignUp(uo, renOther, 'Сосед');
+await dmSend(uo, renOld, { body: 'Привет до смены' });
+const rename = (client, username) => client('/account/username', { method: 'PUT', body: JSON.stringify({ username }) });
+
+r = await rename(guest, renNew);
+check('смена логина — гостю 401', r.status === 401, `${r.status}`);
+r = await rename(un, 'Кириллица');
+check('кириллица — 400', r.status === 400, `${r.status}`);
+r = await rename(un, renOld);
+check('тот же логин — 400', r.status === 400, `${r.status}`);
+r = await rename(un, renOther.toUpperCase());
+check('чужой логин (в другом регистре) — 409', r.status === 409, `${r.status}`);
+r = await rename(un, renNew.toUpperCase());
+check('логин сменён, приведён к нижнему регистру', r.status === 200 && r.body.user?.username === renNew && r.body.previous === renOld && r.body.holdDays === 14
+  && Date.parse(r.body.heldUntil) > Date.now() + 13 * 864e5, JSON.stringify(r.body));
+r = await un('/auth/me');
+check('сеанс тот же — уже с новым логином', r.body.user?.username === renNew, JSON.stringify(r.body.user));
+r = await uo(`/users/${renOld}`);
+check('по старому логину профиля нет', r.status === 404, `${r.status}`);
+r = await uo(`/users/${renNew}`);
+check('по новому — есть', r.status === 200, `${r.status}`);
+r = await uo('/messages');
+check('переписка на месте, собеседник видит новый логин', r.body.conversations?.some((c) => c.user.username === renNew && c.lastMessage.body === 'Привет до смены'), '');
+r = await rename(uo, renOld);
+check('старый логин закреплён — другому 409', r.status === 409, `${r.status}`);
+r = await makeClient()('/auth/login', { method: 'POST', body: JSON.stringify({ username: renOld, password: 'parol12345' }) });
+check('по старому логину не войти', r.status === 401, `${r.status}`);
+r = await makeClient()('/auth/login', { method: 'POST', body: JSON.stringify({ username: renNew, password: 'parol12345' }) });
+check('по новому — входит', r.status === 200, `${r.status}`);
+r = await rename(un, renOld);
+check('свой старый логин можно вернуть', r.status === 200 && r.body.user?.username === renOld, `${r.status}`);
+r = await rename(uo, renNew);
+check('промежуточный теперь тоже закреплён за ним', r.status === 409, `${r.status}`);
+
+// Удалённый аккаунт: его логин тоже не освобождается сразу.
+const ug = makeClient();
+const renGone = `ugone_${stamp}`;
+await legacySignUp(ug, renGone, 'Уходящий');
+await ug('/account', { method: 'DELETE', body: JSON.stringify({ password: 'parol12345' }) });
+r = await rename(uo, renGone);
+check('логин удалённого аккаунта закреплён — 409', r.status === 409, `${r.status}`);
+
+console.log('\n— звонки: сигнализация —');
+// Сами звук и картинка идут между браузерами — здесь проверяется только, что
+// сервер сводит участников: кому что доходит, кто может звонить и когда звонок
+// кончается. Сервер для прогона поднят с CALL_RING_MS=1500 (см. README, «Тесты»).
+const ka = makeClient();
+const kb = makeClient();
+const kc = makeClient();
+const userKa = `calla_${stamp}`;
+const userKb = `callb_${stamp}`;
+const userKc = `callc_${stamp}`;
+await legacySignUp(ka, userKa, 'Звонящая');
+await legacySignUp(kb, userKb, 'Отвечающий');
+await legacySignUp(kc, userKc, 'Третий');
+const OFFER = { type: 'offer', sdp: 'v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\n' };
+const ANSWER = { type: 'answer', sdp: 'v=0\r\no=- 3 4 IN IP4 127.0.0.1\r\ns=-\r\n' };
+const dial = (client, to, extra = {}) => client('/calls', { method: 'POST', body: JSON.stringify({ to, sdp: OFFER, ...extra }) });
+const callPost = (client, id, action, body = {}) => client(`/calls/${id}/${action}`, { method: 'POST', body: JSON.stringify(body) });
+
+r = await guest('/calls/config');
+check('настройки звонков — гостю 401', r.status === 401, `${r.status}`);
+r = await ka('/calls/config');
+check('STUN по умолчанию', r.status === 200 && r.body.iceServers?.[0]?.urls?.some((u) => u.startsWith('stun:')), JSON.stringify(r.body));
+r = await dial(ka, userKa);
+check('себе не позвонить — 400', r.status === 400, `${r.status}`);
+r = await dial(ka, userKb);
+check('собеседник без открытой вкладки — 409', r.status === 409 && /не в сети/.test(r.body.error ?? ''), `${r.status} ${r.body.error}`);
+
+const kaLive = await listen(ka);
+const kbLive = await listen(kb);
+const kcLive = await listen(kc);
+await Promise.all([kaLive, kbLive, kcLive].map((s) => s.waitFor((e) => e.t === 'ready')));
+r = await ka('/calls', { method: 'POST', body: JSON.stringify({ to: userKb, sdp: { type: 'answer', sdp: 'x' } }) });
+check('без offer — 400', r.status === 400, `${r.status}`);
+r = await dial(ka, userKb, { video: true });
+const call1 = r.body.call?.id;
+check('звонок начат', r.status === 201 && typeof call1 === 'string' && r.body.call.video === true, `${r.status} ${JSON.stringify(r.body)}`);
+ev = await kbLive.waitFor((e) => e.t === 'call' && e.kind === 'ring');
+check('вызываемому приходит звонок: кто, видео и offer', ev?.id === call1 && ev.video === true && ev.from?.username === userKa && ev.sdp?.type === 'offer', JSON.stringify(ev));
+check('посторонний ничего не получает', !kcLive.events.some((e) => e.t === 'call'), '');
+r = await dial(kc, userKb);
+check('вызываемый уже в звонке — «занято»', r.status === 409 && /Занято/.test(r.body.error ?? ''), `${r.status} ${r.body.error}`);
+r = await dial(ka, userKc);
+check('звонящий уже в звонке — 409', r.status === 409, `${r.status}`);
+r = await callPost(ka, call1, 'answer', { sdp: ANSWER });
+check('ответить может только вызываемый', r.status === 409, `${r.status}`);
+r = await callPost(kc, call1, 'ice', { candidate: { candidate: 'candidate:1 1 udp 1 1.2.3.4 5 typ host' } });
+check('посторонний в звонок — 404', r.status === 404, `${r.status}`);
+r = await callPost(kb, call1, 'answer', { sdp: ANSWER });
+ev = await kaLive.waitFor((e) => e.t === 'call' && e.kind === 'answer');
+check('ответ доходит звонящему', r.status === 200 && ev?.sdp?.type === 'answer', JSON.stringify(ev));
+r = await callPost(ka, call1, 'ice', { candidate: { candidate: 'candidate:1 1 udp 2122260223 192.0.2.1 54321 typ host', sdpMid: '0', sdpMLineIndex: 0 } });
+ev = await kbLive.waitFor((e) => e.t === 'call' && e.kind === 'ice');
+check('кандидаты передаются собеседнику', r.status === 200 && ev?.candidate?.sdpMid === '0', JSON.stringify(ev));
+r = await callPost(kb, call1, 'ice', { candidate: { candidate: 'x'.repeat(2000) } });
+check('кривой кандидат — 400', r.status === 400, `${r.status}`);
+r = await callPost(kb, call1, 'end');
+ev = await kaLive.waitFor((e) => e.t === 'call' && e.kind === 'end');
+check('положил трубку — собеседник узнаёт, звонок «завершён»', r.status === 200 && r.body.reason === 'hangup' && ev?.reason === 'hangup', JSON.stringify(ev));
+r = await callPost(ka, call1, 'end');
+check('завершённый звонок — 404', r.status === 404, `${r.status}`);
+
+r = await dial(ka, userKb);
+const call2 = r.body.call?.id;
+r = await callPost(kb, call2, 'end');
+ev = await kaLive.waitFor((e) => e.t === 'call' && e.kind === 'end' && e.id === call2);
+check('отклонил до ответа — «отклонён»', r.body.reason === 'declined' && ev?.reason === 'declined', JSON.stringify(ev));
+
+r = await dial(ka, userKb);
+const call3 = r.body.call?.id;
+ev = await kaLive.waitFor((e) => e.t === 'call' && e.kind === 'end' && e.id === call3, 4000);
+const ev3b = kbLive.events.find((e) => e.t === 'call' && e.kind === 'end' && e.id === call3);
+check('никто не ответил — пропущенный у обоих', ev?.reason === 'missed' && ev3b?.reason === 'missed', JSON.stringify([ev, ev3b]));
+
+r = await dial(ka, userKb);
+const call4 = r.body.call?.id;
+await callPost(kb, call4, 'answer', { sdp: ANSWER });
+kbLive.stop();
+ev = await kaLive.waitFor((e) => e.t === 'call' && e.kind === 'end' && e.id === call4, 3000);
+check('вкладка собеседника закрылась — звонок завершается', ev?.reason === 'gone', JSON.stringify(ev));
+
+await kc(`/users/${userKa}/block`, { method: 'PUT' });
+r = await dial(ka, userKc);
+check('в блокировке — 403', r.status === 403, `${r.status}`);
+kaLive.stop();
+kcLive.stop();
+
+console.log('\n— модерация жалоб —');
+const mod = makeClient();
+const mb = makeClient();
+const mc = makeClient();
+const mv = makeClient();
+const userMod = `moder_${stamp}`;
+const userMb = `mrepa_${stamp}`;
+const userMc = `mrepb_${stamp}`;
+const userMv = `mviol_${stamp}`;
+await legacySignUp(mb, userMb, 'Жалобщица');
+await legacySignUp(mc, userMc, 'Жалобщик');
+await legacySignUp(mv, userMv, 'Нарушитель');
+// Модератора назначает владелец сервера (npm run moderator) — здесь прямо в базе.
+legacyDb.prepare('INSERT INTO users (username, display_name, bio, email, password_hash, created_at, moderator) VALUES (?, ?, \'\', ?, ?, ?, 1)')
+  .run(userMod, 'Модератор', `${userMod}@example.test`, LEGACY_HASH, new Date().toISOString());
+r = await mod('/auth/login', { method: 'POST', body: JSON.stringify({ username: userMod, password: 'parol12345' }) });
+check('вход модератора — сразу с флагом', r.body.user?.moderator === true, JSON.stringify(r.body.user));
+const report = (client, targetType, targetId, reason, note) =>
+  client('/reports', { method: 'POST', body: JSON.stringify({ targetType, targetId, reason, ...(note ? { note } : {}) }) });
+const resolve = (client, targetType, targetId, action) =>
+  client('/moderation/resolve', { method: 'POST', body: JSON.stringify({ targetType, targetId, action }) });
+const openReports = async () => (await mod('/moderation/reports')).body.reports ?? [];
+
+r = await mod('/auth/me');
+check('модератор видит свой флаг', r.body.user?.moderator === true, JSON.stringify(r.body.user));
+r = await mb('/auth/me');
+check('у остальных флага нет', !('moderator' in (r.body.user ?? {})), JSON.stringify(r.body.user));
+r = await guest('/moderation/reports');
+check('панель — гостю 401', r.status === 401, `${r.status}`);
+r = await mb('/moderation/reports');
+check('панель — не модератору 403', r.status === 403, `${r.status}`);
+
+r = await mv('/posts', { method: 'POST', body: JSON.stringify({ body: 'Купите мои курсы по заработку' }) });
+const spamPost = r.body.post.id;
+await report(mb, 'post', spamPost, 'spam', 'реклама');
+await report(mc, 'post', spamPost, 'spam');
+r = await mv(`/posts/${spamPost}/comments`, { method: 'POST', body: JSON.stringify({ body: 'и ещё раз реклама' }) });
+const spamComment = r.body.comment.id;
+await report(mb, 'comment', spamComment, 'spam');
+r = await mb('/posts', { method: 'POST', body: JSON.stringify({ body: 'Обычная запись' }) });
+const okPost = r.body.post.id;
+await report(mc, 'post', okPost, 'other', 'не понравилось');
+
+let list = await openReports();
+const spamGroup = list.find((g) => g.targetType === 'post' && g.targetId === spamPost);
+check('жалобы сгруппированы по записи: сколько, причины, комментарии', spamGroup?.count === 2 && spamGroup.reasons.spam === 2
+  && spamGroup.notes.some((n) => n.reporter === userMb && n.note === 'реклама'), JSON.stringify(spamGroup));
+check('в карточке — текст и автор', spamGroup?.subject?.text === 'Купите мои курсы по заработку' && spamGroup.subject.author?.username === userMv, JSON.stringify(spamGroup?.subject));
+check('частые жалобы — сверху', list.findIndex((g) => g.targetId === spamPost && g.targetType === 'post') < list.findIndex((g) => g.targetId === okPost && g.targetType === 'post'), '');
+
+r = await resolve(mod, 'post', okPost, 'dismiss');
+check('жалоба отклонена — запись на месте', r.status === 200 && r.body.resolution === 'dismissed' && (await mb(`/posts/${okPost}`)).status === 200, `${r.status}`);
+r = await resolve(mod, 'post', okPost, 'dismiss');
+check('повторное решение — 404: открытых жалоб нет', r.status === 404, `${r.status}`);
+r = await mod('/moderation/reports?status=resolved');
+check('в разобранных — с решением', r.body.reports?.some((g) => g.targetId === okPost && g.resolution === 'dismissed'), '');
+r = await report(mc, 'post', okPost, 'abuse');
+check('новая жалоба на разобранное — снова открыта', r.status === 201 && r.body.alreadyReported === false
+  && (await openReports()).some((g) => g.targetType === 'post' && g.targetId === okPost), JSON.stringify(r.body));
+await resolve(mod, 'post', okPost, 'dismiss');
+
+r = await resolve(mod, 'comment', spamComment, 'remove');
+check('комментарий удалён модератором', r.status === 200 && r.body.resolution === 'removed'
+  && !(await mb(`/posts/${spamPost}/comments`)).body.comments?.some((c) => c.id === spamComment), `${r.status}`);
+r = await resolve(mod, 'user', 999999, 'remove');
+check('без открытых жалоб — 404', r.status === 404, `${r.status}`);
+r = await resolve(mod, 'post', spamPost, 'launch');
+check('неизвестное решение — 400', r.status === 400, `${r.status}`);
+
+r = await resolve(mod, 'post', spamPost, 'ban');
+check('автор записи заблокирован', r.status === 200 && r.body.resolution === 'banned', `${r.status} ${JSON.stringify(r.body)}`);
+r = await mv('/auth/me');
+check('его сеанс закрыт сразу', r.body.user === null, JSON.stringify(r.body));
+r = await makeClient()('/auth/login', { method: 'POST', body: JSON.stringify({ username: userMv, password: 'parol12345' }) });
+check('войти нельзя — 403 «заблокирован»', r.status === 403 && /заблокирован/.test(r.body.error ?? ''), `${r.status} ${r.body.error}`);
+r = await makeClient()('/auth/login', { method: 'POST', body: JSON.stringify({ username: userMv, password: 'ne-tot' }) });
+check('с неверным паролем — обычное 401: блокировку не выдаём', r.status === 401, `${r.status}`);
+r = await mod('/moderation/banned');
+check('в списке заблокированных', r.body.users?.some((u) => u.username === userMv && u.reason.includes('post')), JSON.stringify(r.body));
+
+await report(mb, 'user', (await mod('/auth/me')).body.user.id, 'abuse');
+r = await resolve(mod, 'user', (await mod('/auth/me')).body.user.id, 'ban');
+check('себя не заблокировать — 400', r.status === 400, `${r.status}`);
+r = await resolve(mod, 'user', (await mod('/auth/me')).body.user.id, 'remove');
+check('человека не «удалить» — 400', r.status === 400, `${r.status}`);
+
+r = await mod(`/moderation/banned/${userMv}`, { method: 'DELETE' });
+check('блокировка снята', r.status === 200, `${r.status}`);
+r = await mv('/auth/login', { method: 'POST', body: JSON.stringify({ username: userMv, password: 'parol12345' }) });
+check('после снятия — входит, записи на месте', r.status === 200 && (await mv(`/posts/${spamPost}`)).status === 200, `${r.status}`);
+r = await mod(`/moderation/banned/${userMv}`, { method: 'DELETE' });
+check('снять ещё раз — 404', r.status === 404, `${r.status}`);
+
+console.log('\n— история звонков —');
+// Звонки секции «сигнализация» между ka и kb: принятый видеозвонок, отклонённый,
+// пропущенный и прерванный закрытием вкладки после ответа.
+r = await ka(`/messages/${userKb}`);
+const callRows = (r.body.messages ?? []).filter((m) => m.call);
+check('в переписке — четыре записи о звонках', callRows.length === 4, JSON.stringify(callRows.map((m) => m.call)));
+check('исходы по порядку: завершён, отклонён, пропущен, завершён', callRows.map((m) => m.call.outcome).join() === 'ended,declined,missed,ended', JSON.stringify(callRows.map((m) => m.call.outcome)));
+check('первый — видеозвонок, с длительностью', callRows[0]?.call.video === true && Number.isInteger(callRows[0].call.duration), JSON.stringify(callRows[0]?.call));
+check('у непринятых длительности нет', callRows[1]?.call.duration === null && callRows[2]?.call.duration === null, '');
+const kaId = (await ka('/auth/me')).body.user.id;
+const kbId = (await kb('/auth/me')).body.user.id;
+check('запись — от звонившего вызываемому, без текста', callRows.every((m) => m.fromId === kaId && m.toId === kbId && m.body === ''), '');
+r = await kb('/messages');
+const kbConv = r.body.conversations?.find((c) => c.user.username === userKa);
+check('пропущенный — непрочитан у вызываемого', kbConv?.unread === 1 && kbConv.lastMessage.call?.outcome === 'ended', JSON.stringify({ unread: kbConv?.unread, last: kbConv?.lastMessage.call }));
+r = await kb('/notifications');
+check('о пропущенном — событие', r.body.notifications?.some((n) => n.kind === 'message' && n.actor.username === userKa), '');
+r = await ka(`/messages/${userKb}/${callRows[0].id}`, { method: 'PATCH', body: JSON.stringify({ body: 'правка' }) });
+check('запись о звонке не правится', r.status === 403, `${r.status}`);
+r = await ka(`/messages/${userKb}`, { method: 'POST', body: JSON.stringify({ forward: { from: 'dm', id: callRows[0].id } }) });
+check('и не пересылается', r.status === 400, `${r.status}`);
+
+console.log('\n— архив чатов —');
+const xa = makeClient();
+const xb = makeClient();
+const userXa = `archa_${stamp}`;
+const userXb = `archb_${stamp}`;
+await legacySignUp(xa, userXa, 'Архивариус');
+await legacySignUp(xb, userXb, 'Собеседник');
+await dmSend(xb, userXa, { body: 'Привет' });
+const setPref = (client, kind, target, body) => client(`/prefs/${kind}/${target}`, { method: 'PUT', body: JSON.stringify(body) });
+const dmRow = async () => (await xa('/messages')).body.conversations?.find((c) => c.user.username === userXb);
+
+r = await setPref(xa, 'dm', userXb, { archived: 'да' });
+check('archived не да/нет — 400', r.status === 400, `${r.status}`);
+r = await setPref(xa, 'dm', userXb, { archived: true });
+check('переписка убрана в архив', r.status === 200 && r.body.archived === true && r.body.muted === false, JSON.stringify(r.body));
+check('в списке — с пометкой «в архиве»', (await dmRow())?.archived === true, '');
+check('у собеседника — нет: архив свой у каждого', (await xb('/messages')).body.conversations?.find((c) => c.user.username === userXa)?.archived === false, '');
+await sleep(5);
+await dmSend(xb, userXa, { body: 'Ты тут?' });
+check('новое сообщение возвращает из архива', (await dmRow())?.archived === false, '');
+await setPref(xa, 'dm', userXb, { archived: true, muted: true });
+await sleep(5);
+await dmSend(xb, userXa, { body: 'Всё равно пишу' });
+check('приглушённая переписка в архиве остаётся', (await dmRow())?.archived === true, '');
+r = await setPref(xa, 'dm', userXb, { archived: false });
+check('вернуть из архива вручную', r.body.archived === false && (await dmRow())?.archived === false && r.body.muted === true, JSON.stringify(r.body));
+r = await xa(`/prefs/dm/${userXb}`);
+check('настройки читаются с архивом', r.status === 200 && r.body.archived === false, JSON.stringify(r.body));
+
+r = await xa('/chats', { method: 'POST', body: JSON.stringify({ title: 'Архивная', members: [userXb] }) });
+const xchat = r.body.chat.id;
+await setPref(xa, 'chat', xchat, { archived: true });
+check('пустая группа в архиве', (await xa('/chats')).body.chats?.find((c) => c.id === xchat)?.archived === true, '');
+await sleep(5);
+await xb(`/chats/${xchat}/messages`, { method: 'POST', body: JSON.stringify({ body: 'Оживим' }) });
+check('сообщение в группе возвращает её из архива', (await xa('/chats')).body.chats?.find((c) => c.id === xchat)?.archived === false, '');
+r = await xb('/channels', { method: 'POST', body: JSON.stringify({ title: 'Архивный канал', handle: `archch_${stamp}` }) });
+await xa(`/channels/archch_${stamp}/subscription`, { method: 'PUT' });
+await setPref(xa, 'channel', `archch_${stamp}`, { archived: true });
+check('канал в архиве', (await xa('/channels')).body.channels?.find((c) => c.handle === `archch_${stamp}`)?.archived === true, '');
+await sleep(5);
+await xb(`/channels/archch_${stamp}/posts`, { method: 'POST', body: JSON.stringify({ body: 'Новая публикация' }) });
+check('новая публикация возвращает канал', (await xa('/channels')).body.channels?.find((c) => c.handle === `archch_${stamp}`)?.archived === false, '');
+
+console.log('\n— вход по QR-коду —');
+const phone = makeClient();
+const desk = makeClient();
+const userQr = `qrusr_${stamp}`;
+await legacySignUp(phone, userQr, 'Телефонный');
+const DESK_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36';
+const qrCreate = (client) => client('/auth/qr', { method: 'POST', headers: { 'User-Agent': DESK_UA } });
+const qrPoll = (client, token, secret) => client('/auth/qr/poll', { method: 'POST', body: JSON.stringify({ token, secret }) });
+
+r = await qrCreate(phone);
+check('уже вошедшему код не нужен — 400', r.status === 400, `${r.status}`);
+r = await qrCreate(desk);
+const qr = r.body;
+check('компьютер получил токен, код и секрет', r.status === 201 && /^[A-Za-z0-9_-]{22}$/.test(qr.token ?? '') && /^[A-HJ-NP-Z2-9]{8}$/.test(qr.code ?? '')
+  && typeof qr.secret === 'string' && qr.expiresIn === 120, JSON.stringify(qr));
+r = await qrPoll(desk, qr.token, 'чужой секрет');
+check('без верного секрета — будто кода нет', r.status === 410, `${r.status}`);
+r = await qrPoll(desk, qr.token, qr.secret);
+check('пока не подтвердили — ждём', r.status === 200 && r.body.status === 'pending', JSON.stringify(r.body));
+r = await guest(`/auth/qr/${qr.token}`);
+check('посмотреть запрос — только вошедшему', r.status === 401, `${r.status}`);
+r = await phone(`/auth/qr/${qr.token}`);
+check('телефон видит, какое устройство просит войти', r.status === 200 && r.body.device === 'Chrome, Windows' && r.body.expiresIn > 100, JSON.stringify(r.body));
+const typed = `${qr.code.slice(0, 4).toLowerCase()}-${qr.code.slice(4)}`;
+r = await phone(`/auth/qr/${encodeURIComponent(typed)}`);
+check('и по коду, набранному как попало', r.status === 200 && r.body.device === 'Chrome, Windows', `${r.status}`);
+r = await phone('/auth/qr/approve', { method: 'POST', body: JSON.stringify({ code: 'AAAAAAAA' }) });
+check('выдуманный код — 404', r.status === 404, `${r.status}`);
+r = await phone('/auth/qr/approve', { method: 'POST', body: JSON.stringify({ code: typed }) });
+check('телефон подтвердил вход', r.status === 200 && r.body.device === 'Chrome, Windows', JSON.stringify(r.body));
+r = await phone('/auth/qr/approve', { method: 'POST', body: JSON.stringify({ token: qr.token }) });
+check('подтвердить второй раз нельзя', r.status === 404, `${r.status}`);
+r = await qrPoll(desk, qr.token, qr.secret);
+check('компьютер вошёл в тот же аккаунт', r.status === 200 && r.body.status === 'approved' && r.body.user?.username === userQr
+  && (await desk('/auth/me')).body.user?.username === userQr, JSON.stringify(r.body));
+r = await qrPoll(desk, qr.token, qr.secret);
+check('код одноразовый', r.status === 410, `${r.status}`);
+r = await phone('/notifications');
+check('на телефоне — событие о входе с компьютера', r.body.notifications?.[0]?.kind === 'new_login' && r.body.notifications[0].device === 'Chrome, Windows', JSON.stringify(r.body.notifications?.[0]));
+r = await phone('/account/sessions');
+check('новый сеанс — с устройством компьютера', r.body.sessions?.some((s) => !s.current && /Chrome/.test(s.userAgent ?? '')), JSON.stringify(r.body.sessions));
+
+console.log('\n— автоудаление —');
+// Ждать сутки тест не может: срок сообщения сдвигается в прошлое прямо в базе,
+// а убирает его обычный такт планировщика (SCHEDULE_TICK_MS=500).
+const ad = makeClient();
+const ae = makeClient();
+const userAd = `autod_${stamp}`;
+const userAe = `autoe_${stamp}`;
+await legacySignUp(ad, userAd, 'Исчезающий');
+await legacySignUp(ae, userAe, 'Собеседница');
+const DAY = 86400;
+const expireNow = (table, id) => legacyDb.prepare(`UPDATE ${table} SET expires_at = ? WHERE id = ?`).run(new Date(Date.now() - 1000).toISOString(), id);
+const setTimer = (client, to, seconds) => client(`/messages/${to}/auto-delete`, { method: 'PUT', body: JSON.stringify({ seconds }) });
+
+r = await dmSend(ad, userAe, { body: 'До таймера' });
+const preTimer = r.body.message;
+check('до таймера срока нет', preTimer.expiresAt === null, JSON.stringify(preTimer.expiresAt));
+r = await setTimer(ad, userAe, 5);
+check('таймер не из списка — 400', r.status === 400, `${r.status}`);
+r = await setTimer(ad, userAe, DAY);
+check('таймер включён', r.status === 200 && r.body.autoDelete === DAY, JSON.stringify(r.body));
+r = await ae(`/messages/${userAd}`);
+check('таймер общий — собеседник его видит', r.body.autoDelete === DAY, `${r.body.autoDelete}`);
+r = await dmSend(ae, userAd, { body: 'Исчезну через сутки' });
+const fading = r.body.message;
+const fadeLeft = Date.parse(fading.expiresAt) - Date.now();
+// Допуск в пять секунд: системные часы подстраиваются, и «сейчас» теста может
+// оказаться на миг раньше «сейчас» сервера.
+check('новое сообщение — со сроком через сутки', fadeLeft > DAY * 1000 - 60_000 && fadeLeft <= DAY * 1000 + 5_000, fading.expiresAt);
+r = await ad(`/messages/${userAe}`, { method: 'POST', body: withFile(PNG, 'kadr.png', 'image/png', { body: 'С файлом' }) });
+const withPhoto = r.body.message;
+await ad(`/messages/${userAe}/${fading.id}/pin`, { method: 'PUT' });
+expireNow('messages', fading.id);
+expireNow('messages', withPhoto.id);
+await sleep(1200);
+r = await ad(`/messages/${userAe}`);
+check('истёкшие исчезли, старое на месте', !r.body.messages?.some((m) => m.id === fading.id || m.id === withPhoto.id)
+  && r.body.messages?.some((m) => m.id === preTimer.id), JSON.stringify(r.body.messages?.map((m) => m.id)));
+check('закреплённое снято вместе с ним', r.body.pinned === null, JSON.stringify(r.body.pinned));
+raw = await ad.raw(withPhoto.attachment.url);
+check('файл вложения удалён', raw.status === 404, `${raw.status}`);
+await setTimer(ae, userAd, 0);
+r = await dmSend(ad, userAe, { body: 'Таймер выключили' });
+check('любой из двоих выключает — новые без срока', r.body.message.expiresAt === null && (await ad(`/messages/${userAe}`)).body.autoDelete === 0, '');
+
+r = await ad('/chats', { method: 'POST', body: JSON.stringify({ title: 'Временная', members: [userAe] }) });
+const tchat = r.body.chat.id;
+r = await ae(`/chats/${tchat}`, { method: 'PATCH', body: JSON.stringify({ autoDelete: DAY }) });
+check('в группе таймер — не участнику', r.status === 403, `${r.status}`);
+r = await ad(`/chats/${tchat}`, { method: 'PATCH', body: JSON.stringify({ autoDelete: 7 * DAY }) });
+check('владелец включил автоудаление в группе', r.status === 200 && r.body.chat?.autoDelete === 7 * DAY, `${r.status}`);
+r = await ae(`/chats/${tchat}/messages`, { method: 'POST', body: JSON.stringify({ body: 'На неделю' }) });
+const weekMsg = r.body.message;
+check('сообщение в группе — со сроком через неделю', Date.parse(weekMsg.expiresAt) - Date.now() > 7 * DAY * 1000 - 60_000, weekMsg.expiresAt);
+expireNow('chat_messages', weekMsg.id);
+await sleep(1200);
+r = await ad(`/chats/${tchat}/messages`);
+check('истёкшее в группе исчезло', !r.body.messages?.some((m) => m.id === weekMsg.id), '');
+
+const tHandle = `timed_${stamp}`;
+await ad('/channels', { method: 'POST', body: JSON.stringify({ title: 'Временный канал', handle: tHandle }) });
+r = await ad(`/channels/${tHandle}`, { method: 'PATCH', body: JSON.stringify({ autoDelete: 30 * DAY }) });
+check('в канале таймер ставит владелец', r.status === 200 && r.body.channel?.autoDelete === 30 * DAY, `${r.status}`);
+r = await ad(`/channels/${tHandle}/posts`, { method: 'POST', body: JSON.stringify({ body: 'На месяц' }) });
+const monthPost = r.body.post;
+check('публикация — со сроком через месяц', Boolean(monthPost?.expiresAt), JSON.stringify(monthPost?.expiresAt));
+expireNow('channel_posts', monthPost.id);
+await sleep(1200);
+r = await ad(`/channels/${tHandle}/posts`);
+check('истёкшая публикация исчезла', !r.body.posts?.some((x) => x.id === monthPost.id), '');
+
+await ae(`/users/${userAd}/block`, { method: 'PUT' });
+r = await setTimer(ad, userAe, DAY);
+check('в блокировке таймер не поставить', r.status === 403, `${r.status}`);
+
+console.log('\n— выгрузка своих данных —');
+const ex = makeClient();
+const ey = makeClient();
+const userEx = `expa_${stamp}`;
+const userEy = `expb_${stamp}`;
+await legacySignUp(ex, userEx, 'Выгружающий');
+await legacySignUp(ey, userEy, 'Собеседник');
+r = await ex('/posts', { method: 'POST', body: JSON.stringify({ body: 'Моя запись для выгрузки' }) });
+const exPost = r.body.post.id;
+await ey(`/posts/${exPost}/comments`, { method: 'POST', body: JSON.stringify({ body: 'Чужой комментарий' }) });
+await ex(`/posts/${exPost}/comments`, { method: 'POST', body: JSON.stringify({ body: 'Мой комментарий' }) });
+await ex(`/users/${userEy}/follow`, { method: 'PUT' });
+await dmSend(ex, userEy, { body: 'Я пишу' });
+await dmSend(ey, userEx, { body: 'Мне отвечают' });
+r = await ex('/chats', { method: 'POST', body: JSON.stringify({ title: 'Выгрузочная', members: [userEy] }) });
+const exChat = r.body.chat.id;
+await ex(`/chats/${exChat}/messages`, { method: 'POST', body: JSON.stringify({ body: 'Моё в группе' }) });
+await ey(`/chats/${exChat}/messages`, { method: 'POST', body: JSON.stringify({ body: 'Чужое в группе' }) });
+await ex('/channels', { method: 'POST', body: JSON.stringify({ title: 'Мой канал', handle: `expch_${stamp}` }) });
+await ex(`/channels/expch_${stamp}/posts`, { method: 'POST', body: JSON.stringify({ body: 'Публикация в канале' }) });
+
+r = await guest('/account/export');
+check('выгрузка — гостю 401', r.status === 401, `${r.status}`);
+raw = await ex.raw('/api/account/export');
+const exportText = await raw.text();
+const dump = JSON.parse(exportText);
+check('выгрузка — файлом с именем', raw.status === 200 && /attachment; filename="duet-expa_\w+-\d{4}-\d{2}-\d{2}\.json"/.test(raw.headers.get('content-disposition') ?? '')
+  && /no-store/.test(raw.headers.get('cache-control') ?? ''), raw.headers.get('content-disposition'));
+check('профиль и формат', dump.format === 'duet-export/1' && dump.profile?.username === userEx && dump.profile.displayName === 'Выгружающий', JSON.stringify(dump.profile));
+check('записи и только свои комментарии', dump.posts?.some((x) => x.body === 'Моя запись для выгрузки')
+  && dump.comments?.length === 1 && dump.comments[0].body === 'Мой комментарий', JSON.stringify(dump.comments));
+check('подписки', dump.following?.some((f) => f.username === userEy), JSON.stringify(dump.following));
+const exConv = dump.conversations?.find((c) => c.with === userEy);
+check('личная переписка — обе стороны', exConv?.messages.some((m) => m.from === 'me' && m.body === 'Я пишу')
+  && exConv.messages.some((m) => m.from === userEy && m.body === 'Мне отвечают'), JSON.stringify(exConv));
+const exGroup = dump.groups?.find((g) => g.id === exChat);
+check('в группе — только свои сообщения', exGroup?.myMessages.length === 1 && exGroup.myMessages[0].body === 'Моё в группе', JSON.stringify(exGroup));
+check('свой канал с публикациями', dump.channels?.own?.[0]?.posts?.[0]?.body === 'Публикация в канале', JSON.stringify(dump.channels));
+check('сеансы — без токенов', dump.sessions?.length >= 1 && dump.sessions.every((s) => !('token' in s)), JSON.stringify(dump.sessions));
+check('ни хеша пароля, ни токенов', !/scrypt\$|password_hash|"token"/.test(exportText), exportText.match(/scrypt\$|password_hash|"token"/)?.[0]);
+
+console.log('\n— разметка текста —');
+const mkA = makeClient();
+const mkB = makeClient();
+const userMkA = `fmta_${stamp}`;
+const userMkB = `fmtb_${stamp}`;
+await legacySignUp(mkA, userMkA, 'Оформитель');
+await legacySignUp(mkB, userMkB, 'Читатель');
+const markedText = '**Итог:** __переносим__ на ~~среду~~ четверг, ||торт — сюрприз||, `npm run dev`';
+r = await dmSend(mkA, userMkB, { body: markedText });
+const markedMsg = r.body.message;
+check('текст хранится со знаками, как написан', r.status === 201 && markedMsg?.body === markedText, `${r.status} ${markedMsg?.body}`);
+r = await dmSend(mkB, userMkA, { body: 'Понял', replyTo: markedMsg.id });
+check('цитата в ответе — без знаков, спойлер скрыт',
+  r.body.message?.replyTo?.body === 'Итог: переносим на среду четверг, ▒▒▒, npm run dev', r.body.message?.replyTo?.body);
+r = await mkA(`/messages/${userMkB}/${markedMsg.id}/pin`, { method: 'PUT' });
+check('закреплённое — тоже без знаков', r.body.pinned?.body?.startsWith('Итог: переносим') && !r.body.pinned.body.includes('сюрприз'), r.body.pinned?.body);
+r = await mkB(`/messages/${userMkA}/search?q=${encodeURIComponent('переносим')}`);
+check('найденное — без знаков', r.body.results?.[0]?.body?.startsWith('Итог: переносим на среду'), JSON.stringify(r.body.results?.[0]));
+r = await dmSend(mkA, userMkB, { body: '2 ** 3 = 8, а a__b__c — имя' });
+r = await dmSend(mkB, userMkA, { body: 'ок', replyTo: r.body.message.id });
+check('знаки у пробела и внутри слова — как у клиента', r.body.message?.replyTo?.body === '2 ** 3 = 8, а abc — имя', r.body.message?.replyTo?.body);
+
+console.log('\n— кто поставил реакцию —');
+const rxA = makeClient();
+const rxB = makeClient();
+const rxC = makeClient();
+const rxOut = makeClient();
+const userRxA = `rxa_${stamp}`;
+const userRxB = `rxb_${stamp}`;
+const userRxC = `rxc_${stamp}`;
+const userRxOut = `rxo_${stamp}`;
+await legacySignUp(rxA, userRxA, 'Автор');
+await legacySignUp(rxB, userRxB, 'Бета');
+await legacySignUp(rxC, userRxC, 'Гамма');
+await legacySignUp(rxOut, userRxOut, 'Посторонний');
+r = await rxA('/chats', { method: 'POST', body: JSON.stringify({ title: 'Реакции', members: [userRxB, userRxC] }) });
+const rxChat = r.body.chat.id;
+r = await rxA(`/chats/${rxChat}/messages`, { method: 'POST', body: JSON.stringify({ body: 'Кто за?' }) });
+const rxMsg = r.body.message.id;
+const rxPath = `/chats/${rxChat}/messages/${rxMsg}`;
+await rxB(`${rxPath}/reaction`, { method: 'PUT', body: JSON.stringify({ emoji: '👍' }) });
+await new Promise((ok) => setTimeout(ok, 15));
+await rxC(`${rxPath}/reaction`, { method: 'PUT', body: JSON.stringify({ emoji: '🔥' }) });
+r = await rxB(`${rxPath}/reactions`);
+check('список реакций — любому участнику, свежие сверху',
+  r.status === 200 && r.body.reactions?.map((x) => `${x.user.username}:${x.emoji}`).join(',') === `${userRxC}:🔥,${userRxB}:👍`,
+  `${r.status} ${JSON.stringify(r.body)}`);
+check('у реакции — человек и время, без лишнего', typeof r.body.reactions?.[0]?.at === 'string' && r.body.reactions[0].user.displayName === 'Гамма'
+  && !('email' in r.body.reactions[0].user), JSON.stringify(r.body.reactions?.[0]));
+await rxB(`${rxPath}/reaction`, { method: 'PUT', body: JSON.stringify({ emoji: '❤️' }) });
+r = await rxA(`${rxPath}/reactions`);
+check('сменил реакцию — в списке одна, новая', r.body.reactions?.filter((x) => x.user.username === userRxB).map((x) => x.emoji).join() === '❤️', JSON.stringify(r.body));
+r = await rxOut(`${rxPath}/reactions`);
+check('не участнику — 404', r.status === 404, `${r.status}`);
+r = await rxA(`/chats/${rxChat}/messages/999999999/reactions`);
+check('чужое или несуществующее сообщение — 404', r.status === 404, `${r.status}`);
+await rxA(`/users/${userRxC}/block`, { method: 'PUT' });
+r = await rxA(`${rxPath}/reactions`);
+check('заблокированного в списке нет', r.body.reactions?.length === 1 && r.body.reactions[0].user.username === userRxB, JSON.stringify(r.body));
+r = await rxC(`${rxPath}/reactions`);
+check('заблокированный не видит и само сообщение — 404, как везде', r.status === 404, `${r.status}`);
+
+console.log('\n— вход с кодом из приложения —');
+const tf = makeClient();
+const userTf = `totp_${stamp}`;
+await legacySignUp(tf, userTf, 'Осторожный');
+const tfLogin = (client) => client('/auth/login', { method: 'POST', body: JSON.stringify({ username: userTf, password: 'parol12345' }) });
+const tfCode = (client, ticket, code) => client('/auth/2fa', { method: 'POST', body: JSON.stringify({ ticket, code }) });
+
+r = await guest('/account/2fa/setup', { method: 'POST', body: '{}' });
+check('гостю — 401', r.status === 401, `${r.status}`);
+r = await tf('/account');
+check('по умолчанию выключено', r.body.twoFactor?.enabled === false, JSON.stringify(r.body.twoFactor));
+r = await tf('/account/2fa/setup', { method: 'POST', body: JSON.stringify({ password: 'не тот' }) });
+check('подключение — только с паролем, если он есть', r.status === 403, `${r.status}`);
+r = await tf('/account/2fa/setup', { method: 'POST', body: JSON.stringify({ password: 'parol12345' }) });
+const tfSecret = r.body.secret;
+check('секрет и адрес для QR', r.status === 200 && /^[A-Z2-7]{32}$/.test(tfSecret ?? '')
+  && r.body.uri === `otpauth://totp/${encodeURIComponent('Duet')}:${userTf}?secret=${tfSecret}&issuer=${encodeURIComponent('Duet')}&algorithm=SHA1&digits=6&period=30`,
+  JSON.stringify(r.body));
+r = await tf('/account');
+check('пока код не подтверждён — не включено', r.body.twoFactor?.enabled === false, JSON.stringify(r.body.twoFactor));
+r = await tfLogin(makeClient());
+check('и вход пока без кода', r.status === 200 && r.body.user?.username === userTf, JSON.stringify(r.body));
+r = await tf('/account/2fa/enable', { method: 'POST', body: JSON.stringify({ code: '000000' === totpCode(tfSecret) ? '111111' : '000000' }) });
+check('неверный первый код — не включает', r.status === 403, `${r.status}`);
+const enableCode = totpCode(tfSecret);
+r = await tf('/account/2fa/enable', { method: 'POST', body: JSON.stringify({ code: enableCode }) });
+const backup = r.body.backupCodes ?? [];
+check('включено: десять резервных кодов вида xxxx-xxxx', r.status === 200 && backup.length === 10 && backup.every((c) => /^[a-z2-9]{4}-[a-z2-9]{4}$/.test(c))
+  && new Set(backup).size === 10, JSON.stringify(r.body));
+r = await tf('/account');
+check('в настройках — включено и сколько кодов осталось', r.body.twoFactor?.enabled === true && r.body.twoFactor.backupCodesLeft === 10, JSON.stringify(r.body.twoFactor));
+
+const tfNew = makeClient();
+r = await tfLogin(tfNew);
+check('пароль верный — ещё не вход, а шаг с кодом', r.status === 200 && r.body.status === 'two-factor' && typeof r.body.ticket === 'string' && !r.body.user,
+  JSON.stringify(r.body));
+const tfTicket = r.body.ticket;
+check('сеанса после пароля нет', (await tfNew('/auth/me')).body.user === null, '');
+r = await tfLogin(makeClient());
+r = await makeClient()('/auth/login', { method: 'POST', body: JSON.stringify({ username: userTf, password: 'не тот' }) });
+check('неверный пароль — как раньше, 401 без намёка на код', r.status === 401 && !r.body.ticket, JSON.stringify(r.body));
+r = await tfCode(tfNew, tfTicket, enableCode);
+check('код, которым включали, второй раз не проходит', r.status === 403, `${r.status}`);
+r = await tfCode(tfNew, tfTicket, totpCode(tfSecret, 1));
+check('свежий код — вход', r.status === 200 && r.body.user?.username === userTf && (await tfNew('/auth/me')).body.user?.username === userTf,
+  `${r.status} ${JSON.stringify(r.body)}`);
+r = await tfCode(tfNew, tfTicket, totpCode(tfSecret, 1));
+check('билет одноразовый', r.status === 410, `${r.status}`);
+r = await tfCode(tfNew, 'выдуманный', totpCode(tfSecret));
+check('выдуманный билет — 410', r.status === 410, `${r.status}`);
+
+const tfGuess = makeClient();
+r = await tfLogin(tfGuess);
+const guessTicket = r.body.ticket;
+for (let i = 0; i < 5; i++) r = await tfCode(tfGuess, guessTicket, String(100000 + i));
+check('пять неверных кодов — билет сгорает', r.status === 403 && (await tfCode(tfGuess, guessTicket, totpCode(tfSecret))).status === 410, `${r.status}`);
+
+const tfBackup = makeClient();
+r = await tfLogin(tfBackup);
+r = await tfCode(tfBackup, r.body.ticket, backup[0].toUpperCase().replace('-', ' '));
+check('резервный код (в любом регистре, с пробелом) — вход и сколько осталось', r.status === 200 && r.body.backupCodesLeft === 9, JSON.stringify(r.body));
+r = await tfLogin(makeClient());
+r = await tfCode(makeClient(), r.body.ticket, backup[0]);
+check('резервный код одноразовый', r.status === 403, `${r.status}`);
+
+r = await tf('/account/2fa/backup-codes', { method: 'POST', body: JSON.stringify({ code: 'не код' }) });
+check('новые резервные коды — только с кодом', r.status === 403, `${r.status}`);
+r = await tf('/account/2fa/backup-codes', { method: 'POST', body: JSON.stringify({ code: backup[1] }) });
+const backup2 = r.body.backupCodes ?? [];
+check('новые резервные коды', r.status === 200 && backup2.length === 10 && !backup2.includes(backup[2]), `${r.status}`);
+const tfOld = makeClient();
+r = await tfLogin(tfOld);
+r = await tfCode(tfOld, r.body.ticket, backup[2]);
+check('прежние резервные коды больше не работают', r.status === 403, `${r.status}`);
+
+r = await tf('/account/2fa/disable', { method: 'POST', body: JSON.stringify({ password: 'не тот', code: backup2[0] }) });
+check('выключить — не без пароля', r.status === 403, `${r.status}`);
+r = await tf('/account/2fa/disable', { method: 'POST', body: JSON.stringify({ password: 'parol12345', code: '123' }) });
+check('и не без кода', r.status === 403, `${r.status}`);
+r = await tf('/account/2fa/disable', { method: 'POST', body: JSON.stringify({ password: 'parol12345', code: backup2[0] }) });
+check('выключено паролем и резервным кодом', r.status === 200, `${r.status} ${JSON.stringify(r.body)}`);
+r = await tfLogin(makeClient());
+check('после выключения — снова вход одним паролем', r.status === 200 && r.body.user?.username === userTf, JSON.stringify(r.body));
+r = await tf('/account');
+check('в настройках — выключено', r.body.twoFactor?.enabled === false, JSON.stringify(r.body.twoFactor));
+
+console.log('\n— автозавершение сеансов —');
+const ttlA = makeClient();
+const ttlB = makeClient();
+const ttlC = makeClient();
+const userTtl = `ttl_${stamp}`;
+await legacySignUp(ttlA, userTtl, 'Сеансовый');
+const ttlLogin = (client) => client('/auth/login', { method: 'POST', body: JSON.stringify({ username: userTtl, password: 'parol12345' }) });
+await ttlLogin(ttlB);
+const agoIso = (ms) => new Date(Date.now() - ms).toISOString();
+const sessionIdOf = async (client) => (await client('/account/sessions')).body.sessions?.find((s) => s.current)?.id;
+const idTtlA = await sessionIdOf(ttlA);
+const idTtlB = await sessionIdOf(ttlB);
+
+r = await ttlA('/account');
+check('по умолчанию — месяц без использования', r.body.sessionTtlDays === 30, JSON.stringify(r.body.sessionTtlDays));
+r = await ttlA('/account/sessions');
+check('у сеанса — когда им пользовались', r.body.sessions?.length === 2 && r.body.sessions.every((s) => typeof s.lastUsedAt === 'string'), JSON.stringify(r.body.sessions));
+r = await ttlA('/account/session-ttl', { method: 'PUT', body: JSON.stringify({ days: 3 }) });
+check('срок не из списка — 400', r.status === 400, `${r.status}`);
+r = await guest('/account/session-ttl', { method: 'PUT', body: JSON.stringify({ days: 7 }) });
+check('гостю — 401', r.status === 401, `${r.status}`);
+
+// Вторым сеансом не пользовались десять дней — неделя его закрывает сразу.
+legacyDb.prepare('UPDATE sessions SET last_used_at = ? WHERE rowid = ?').run(agoIso(10 * 864e5), idTtlB);
+r = await ttlA('/account/session-ttl', { method: 'PUT', body: JSON.stringify({ days: 7 }) });
+check('срок «неделя» — давно неактивный сеанс закрыт сразу', r.status === 200 && r.body.days === 7 && r.body.ended === 1, JSON.stringify(r.body));
+check('им больше не войти', (await ttlB('/auth/me')).body.user === null, '');
+check('текущий — на месте', (await ttlA('/auth/me')).body.user?.username === userTtl, '');
+r = await ttlA('/account');
+check('в настройках — неделя', r.body.sessionTtlDays === 7, JSON.stringify(r.body.sessionTtlDays));
+
+// Пользуются — срок сдвигается вперёд (не чаще раза в час) вместе с кукой.
+legacyDb.prepare('UPDATE sessions SET last_used_at = ?, expires_at = ? WHERE rowid = ?')
+  .run(agoIso(2 * 3_600_000), new Date(Date.now() + 3_600_000).toISOString(), idTtlA);
+raw = await ttlA.raw('/api/auth/me');
+const extended = legacyDb.prepare('SELECT expires_at FROM sessions WHERE rowid = ?').get(idTtlA);
+const extendedLeft = Date.parse(extended?.expires_at) - Date.now();
+check('пользуются — срок сдвинут на неделю вперёд', extendedLeft > 7 * 864e5 - 60_000 && extendedLeft <= 7 * 864e5 + 5_000, extended?.expires_at);
+check('и кука продлена', /sid=/.test(raw.headers.get('set-cookie') ?? ''), raw.headers.get('set-cookie'));
+raw = await ttlA.raw('/api/auth/me');
+check('свежий сеанс не продлевается на каждом запросе', !raw.headers.get('set-cookie'), raw.headers.get('set-cookie'));
+
+// Истёкшие убирает такт планировщика — вместе с их пуш-подписками.
+await ttlLogin(ttlC);
+const idTtlC = await sessionIdOf(ttlC);
+legacyDb.prepare('UPDATE sessions SET expires_at = ? WHERE rowid = ?').run(agoIso(1000), idTtlC);
+await sleep(Number(process.env.SCHEDULE_TICK_MS ?? 500) * 2 + 300);
+check('истёкший сеанс убран тактом планировщика', !legacyDb.prepare('SELECT 1 FROM sessions WHERE rowid = ?').get(idTtlC), '');
+
+console.log('\n— прочитать все —');
+const raA = makeClient();
+const raB = makeClient();
+const userRaA = `rda_${stamp}`;
+const userRaB = `rdb_${stamp}`;
+await legacySignUp(raA, userRaA, 'Читатель');
+await legacySignUp(raB, userRaB, 'Писатель');
+const raHandle = `rdch_${stamp}`.slice(0, 32);
+await raB('/channels', { method: 'POST', body: JSON.stringify({ title: 'Новости', handle: raHandle }) });
+await raA(`/channels/${raHandle}/subscription`, { method: 'PUT' });
+r = await raB('/chats', { method: 'POST', body: JSON.stringify({ title: 'Читальня', members: [userRaA] }) });
+const raChat = r.body.chat.id;
+// Один чат приглушён и убран в архив — «прочитать все» касается и его.
+await raA(`/prefs/chat/${raChat}`, { method: 'PUT', body: JSON.stringify({ muted: true, archived: true }) });
+await dmSend(raB, userRaA, { body: 'Раз' });
+const raDm = (await dmSend(raB, userRaA, { body: 'Два' })).body.message;
+await raB(`/chats/${raChat}/messages`, { method: 'POST', body: JSON.stringify({ body: `@${userRaA}, глянь` }) });
+await raB(`/channels/${raHandle}/posts`, { method: 'POST', body: JSON.stringify({ body: 'Свежая новость' }) });
+const unreadOf = async () => ({
+  dm: (await raA('/messages')).body.conversations?.find((c) => c.user.username === userRaB)?.unread,
+  chat: (await raA('/chats')).body.chats?.find((c) => c.id === raChat)?.unread,
+  channel: (await raA('/channels')).body.channels?.find((c) => c.handle === raHandle)?.unread,
+});
+check('до — непрочитано везде', JSON.stringify(await unreadOf()) === JSON.stringify({ dm: 2, chat: 1, channel: 1 }), JSON.stringify(await unreadOf()));
+
+r = await guest('/read-all', { method: 'POST' });
+check('гостю — 401', r.status === 401, `${r.status}`);
+r = await raA('/read-all', { method: 'POST' });
+check('прочитать все — сколько отмечено', r.status === 200 && r.body.dms === 2 && r.body.chats === 1 && r.body.channels === 1, JSON.stringify(r.body));
+check('после — ноль везде, и в приглушённом архивном чате', JSON.stringify(await unreadOf()) === JSON.stringify({ dm: 0, chat: 0, channel: 0 }), JSON.stringify(await unreadOf()));
+r = await raA('/chats');
+check('и «@» в списке погас', r.body.chats?.find((c) => c.id === raChat)?.mentions === 0, '');
+r = await raA('/notifications');
+check('события о сообщениях и упоминании прочитаны', (r.body.notifications ?? []).filter((n) => ['message', 'chat_message', 'mention'].includes(n.kind)).every((n) => n.readAt != null), JSON.stringify(r.body.notifications?.map((n) => [n.kind, n.readAt])));
+r = await raB(`/messages/${userRaA}`);
+check('у отправителя — вторые галочки', r.body.messages?.find((m) => m.id === raDm.id)?.readAt != null, JSON.stringify(r.body.messages?.at(-1)));
+r = await raA('/read-all', { method: 'POST' });
+check('повторно — отмечать нечего', r.body.dms === 0 && r.body.chats === 0 && r.body.channels === 0, JSON.stringify(r.body));
+
+console.log('\n— викторины —');
+const qzA = makeClient();
+const qzB = makeClient();
+const qzC = makeClient();
+const userQzA = `qza_${stamp}`;
+const userQzB = `qzb_${stamp}`;
+const userQzC = `qzc_${stamp}`;
+await legacySignUp(qzA, userQzA, 'Ведущий');
+await legacySignUp(qzB, userQzB, 'Игрок');
+await legacySignUp(qzC, userQzC, 'Знаток');
+r = await qzA('/chats', { method: 'POST', body: JSON.stringify({ title: 'Викторина', members: [userQzB, userQzC] }) });
+const qzChat = r.body.chat.id;
+const quizPost = (poll) => qzA(`/chats/${qzChat}/messages`, { method: 'POST', body: JSON.stringify({ poll }) });
+const quizVote = (client, pollId, options) => client(`/polls/${pollId}/vote`, { method: 'PUT', body: JSON.stringify({ options }) });
+const base = { question: 'Какая плёнка цветная?', options: ['Ilford HP5', 'Kodak Gold', 'Fomapan'], quiz: true };
+
+r = await quizPost({ ...base });
+check('викторина без правильного ответа — 400', r.status === 400 && /правильный/.test(r.body.error ?? ''), `${r.status} ${r.body.error}`);
+r = await quizPost({ ...base, correct: 3 });
+check('правильный за пределами вариантов — 400', r.status === 400, `${r.status}`);
+r = await quizPost({ ...base, correct: 1, multiple: true });
+check('викторина с несколькими ответами — 400', r.status === 400, `${r.status}`);
+r = await quizPost({ ...base, correct: 1, explanation: 'х'.repeat(201) });
+check('пояснение длиннее 200 — 400', r.status === 400, `${r.status}`);
+r = await quizPost({ ...base, correct: 1, explanation: 'Gold — цветной негатив, остальные — ч/б.' });
+const quiz = r.body.message?.poll;
+const goldId = quiz?.options[1].id;
+check('викторина создана; автору правильный ответ виден сразу', r.status === 201 && quiz?.quiz === true && quiz.multiple === false
+  && quiz.correctOptionId === goldId && quiz.explanation?.startsWith('Gold'), `${r.status} ${JSON.stringify(quiz)}`);
+r = await qzB(`/chats/${qzChat}/messages`);
+const seenB = r.body.messages?.at(-1)?.poll;
+check('игроку до ответа — ни правильного, ни пояснения', seenB?.quiz === true && seenB.correctOptionId === null && seenB.explanation === null
+  && seenB.options.every((o) => o.votes === null), JSON.stringify(seenB));
+r = await quizVote(qzB, quiz.id, [quiz.options[0].id, goldId]);
+check('два ответа сразу — 400', r.status === 400, `${r.status}`);
+r = await quizVote(qzB, quiz.id, [quiz.options[0].id]);
+check('ответил неверно — открылись правильный и пояснение', r.status === 200 && r.body.poll?.myVotes[0] === quiz.options[0].id
+  && r.body.poll.correctOptionId === goldId && r.body.poll.explanation?.startsWith('Gold'), JSON.stringify(r.body));
+r = await quizVote(qzB, quiz.id, [goldId]);
+check('переответить нельзя', r.status === 400 && /не меняют/.test(r.body.error ?? ''), `${r.status} ${r.body.error}`);
+r = await quizVote(qzB, quiz.id, []);
+check('и отозвать ответ — тоже', r.status === 400, `${r.status}`);
+r = await quizVote(qzC, quiz.id, [goldId]);
+check('второй игрок ответил верно — итоги', r.status === 200 && r.body.poll?.total === 2
+  && r.body.poll.options.find((o) => o.id === goldId)?.votes === 1, JSON.stringify(r.body.poll));
+// Обычный опрос по-прежнему разрешает передумать.
+r = await quizPost({ question: 'Когда идём?', options: ['Суббота', 'Воскресенье'] });
+const plainPoll = r.body.message?.poll;
+await quizVote(qzB, plainPoll.id, [plainPoll.options[0].id]);
+r = await quizVote(qzB, plainPoll.id, [plainPoll.options[1].id]);
+check('в обычном опросе голос по-прежнему меняют', r.status === 200 && r.body.poll?.quiz === false && r.body.poll.correctOptionId === null, JSON.stringify(r.body.poll));
+
+console.log('\n— ответы на комментарии —');
+const crA = makeClient();
+const crB = makeClient();
+const crC = makeClient();
+const userCrA = `cra_${stamp}`;
+const userCrB = `crb_${stamp}`;
+const userCrC = `crc_${stamp}`;
+await legacySignUp(crA, userCrA, 'Автор поста');
+await legacySignUp(crB, userCrB, 'Бета');
+await legacySignUp(crC, userCrC, 'Гамма');
+r = await crA('/posts', { method: 'POST', body: JSON.stringify({ body: 'Проявил первую плёнку' }) });
+const crPost = r.body.post.id;
+r = await crA('/posts', { method: 'POST', body: JSON.stringify({ body: 'Другая запись' }) });
+const crOther = r.body.post.id;
+const crComment = (client, post, body, replyTo) =>
+  client(`/posts/${post}/comments`, { method: 'POST', body: JSON.stringify({ body, replyTo }) });
+const eventsOf = async (client, kind) => (await client('/notifications')).body.notifications?.filter((n) => n.kind === kind) ?? [];
+
+r = await crComment(crB, crPost, 'Какая плёнка?');
+const crRoot = r.body.comment;
+check('обычный комментарий — без replyTo', r.status === 201 && crRoot?.replyTo === null, JSON.stringify(r.body));
+r = await crComment(crC, crPost, 'Похоже на HP5', crRoot.id);
+const crReply = r.body.comment;
+check('ответ на комментарий — кому ответили', r.status === 201 && crReply?.replyTo?.id === crRoot.id
+  && crReply.replyTo.author.username === userCrB && crReply.replyTo.author.displayName === 'Бета', JSON.stringify(r.body));
+let crEvents = await eventsOf(crB, 'comment_reply');
+check('тому, кому ответили, — событие с цитатой ответа', crEvents.length === 1 && crEvents[0].actor.username === userCrC
+  && crEvents[0].comment?.excerpt === 'Похоже на HP5' && crEvents[0].post?.id === crPost, JSON.stringify(crEvents));
+check('автор поста — как раньше, «comment»', (await eventsOf(crA, 'comment')).length === 2 && (await eventsOf(crA, 'comment_reply')).length === 0, '');
+r = await crComment(crA, crPost, 'Да, HP5', crReply.id);
+check('автор поста отвечает на ответ — событие Гамме', r.status === 201 && (await eventsOf(crC, 'comment_reply')).length === 1, `${r.status}`);
+r = await crComment(crB, crPost, 'Сам себе', crRoot.id);
+check('ответ самому себе — без события', r.status === 201 && (await eventsOf(crB, 'comment_reply')).length === 1, `${r.status}`);
+r = await crComment(crB, crOther, 'Не туда', crRoot.id);
+check('ответ на комментарий другого поста — 400', r.status === 400, `${r.status}`);
+r = await crComment(crB, crPost, 'В пустоту', 999999999);
+check('ответ на несуществующий — 400', r.status === 400, `${r.status}`);
+r = await crB(`/posts/${crPost}/comments`);
+check('в треде у ответа — replyTo', r.body.comments?.find((c) => c.id === crReply.id)?.replyTo?.id === crRoot.id, JSON.stringify(r.body.comments?.map((c) => [c.id, c.replyTo?.id])));
+await crB(`/users/${userCrC}/block`, { method: 'PUT' });
+r = await crComment(crC, crPost, 'Ещё ответ', crRoot.id);
+check('на комментарий того, с кем в блокировке, ответить нельзя', r.status === 400, `${r.status}`);
+await crB(`/users/${userCrC}/block`, { method: 'DELETE' });
+await crB(`/comments/${crRoot.id}`, { method: 'DELETE' });
+r = await crA(`/posts/${crPost}/comments`);
+check('удалили исходный — ответ остался, уже не ответ', r.body.comments?.find((c) => c.id === crReply.id)?.replyTo === null, JSON.stringify(r.body.comments?.find((c) => c.id === crReply.id)));
+
+console.log('\n— темы переписки —');
+const thA = makeClient();
+const thB = makeClient();
+const userThA = `tha_${stamp}`;
+const userThB = `thb_${stamp}`;
+await legacySignUp(thA, userThA, 'Оформитель');
+await legacySignUp(thB, userThB, 'Собеседник');
+await dmSend(thA, userThB, { body: 'Привет' });
+const themeOfDm = async (client, other) => (await client(`/prefs/dm/${other}`)).body.theme;
+
+check('по умолчанию — «как везде»', (await themeOfDm(thA, userThB)) === null, '');
+r = await thA(`/prefs/dm/${userThB}`, { method: 'PUT', body: JSON.stringify({ theme: 'неон' }) });
+check('тема не из списка — 400', r.status === 400, `${r.status}`);
+r = await thA(`/prefs/dm/${userThB}`, { method: 'PUT', body: JSON.stringify({ theme: 'sea' }) });
+check('тема выставлена', r.status === 200 && r.body.theme === 'sea' && r.body.pinned === false, JSON.stringify(r.body));
+check('и читается', (await themeOfDm(thA, userThB)) === 'sea', '');
+check('собеседник её не видит — у него своя', (await themeOfDm(thB, userThA)) === null, '');
+r = await thA(`/prefs/dm/${userThB}`, { method: 'PUT', body: JSON.stringify({ muted: true }) });
+check('другие настройки тему не трогают', r.body.theme === 'sea' && r.body.muted === true, JSON.stringify(r.body));
+r = await thA(`/prefs/dm/${userThB}`, { method: 'PUT', body: JSON.stringify({ muted: false }) });
+check('тема одна держит настройку чата', r.body.theme === 'sea', JSON.stringify(r.body));
+r = await thA(`/prefs/dm/${userThB}`, { method: 'PUT', body: JSON.stringify({ theme: 'default' }) });
+check('«как везде» — тема снята', r.status === 200 && r.body.theme === null && (await themeOfDm(thA, userThB)) === null, JSON.stringify(r.body));
+r = await thA('/chats', { method: 'POST', body: JSON.stringify({ title: 'Оформление', members: [userThB] }) });
+const thChat = r.body.chat.id;
+r = await thA(`/prefs/chat/${thChat}`, { method: 'PUT', body: JSON.stringify({ theme: 'forest' }) });
+check('тема и у группы', r.body.theme === 'forest' && (await thA(`/prefs/chat/${thChat}`)).body.theme === 'forest', JSON.stringify(r.body));
+
+console.log('\n— правка записи —');
+const peA = makeClient();
+const peB = makeClient();
+const userPeA = `pea_${stamp}`;
+const userPeB = `peb_${stamp}`;
+await legacySignUp(peA, userPeA, 'Автор');
+await legacySignUp(peB, userPeB, 'Читатель');
+r = await peA('/posts', { method: 'POST', body: JSON.stringify({ body: `Проявил плёнку опечатко${stamp}` }) });
+const pePost = r.body.post;
+check('новая запись — без пометки «изменено»', pePost?.editedAt === null, JSON.stringify(pePost));
+const patchPost = (client, id, body) => client(`/posts/${id}`, { method: 'PATCH', body: JSON.stringify({ body }) });
+
+r = await guest(`/posts/${pePost.id}`, { method: 'PATCH', body: JSON.stringify({ body: 'х' }) });
+check('гостю — 401', r.status === 401, `${r.status}`);
+r = await patchPost(peB, pePost.id, 'Чужая правка');
+check('чужую запись — 403', r.status === 403, `${r.status}`);
+r = await patchPost(peA, pePost.id, '   ');
+check('пустой текст у записи без снимка — 400', r.status === 400, `${r.status}`);
+r = await patchPost(peA, pePost.id, 'х'.repeat(501));
+check('длиннее 500 — 400', r.status === 400, `${r.status}`);
+r = await patchPost(peA, pePost.id, pePost.body);
+check('тот же текст — «изменено» не ставится', r.status === 200 && r.body.post?.editedAt === null, JSON.stringify(r.body.post));
+r = await patchPost(peA, pePost.id, `Проявил плёнку исправлено${stamp}`);
+check('правка — новый текст и «изменено»', r.status === 200 && r.body.post?.body === `Проявил плёнку исправлено${stamp}` && typeof r.body.post.editedAt === 'string', JSON.stringify(r.body.post));
+r = await peB(`/posts/${pePost.id}`);
+check('читатель видит новый текст и пометку', r.body.post?.body.includes('исправлено') && r.body.post.editedAt != null, JSON.stringify(r.body.post));
+r = await peB(`/search/posts?q=${encodeURIComponent(`исправлено${stamp}`)}`);
+check('поиск находит новый текст', r.body.posts?.some((x) => x.id === pePost.id), JSON.stringify(r.body.posts?.map((x) => x.id)));
+r = await peB(`/search/posts?q=${encodeURIComponent(`опечатко${stamp}`)}`);
+check('а старый — уже нет', !r.body.posts?.some((x) => x.id === pePost.id), JSON.stringify(r.body.posts?.map((x) => x.id)));
+legacyDb.prepare('UPDATE posts SET created_at = ? WHERE id = ?').run(new Date(Date.now() - 49 * 3_600_000).toISOString(), pePost.id);
+r = await patchPost(peA, pePost.id, 'Через двое суток');
+check('старше 48 часов — 403', r.status === 403 && /48 часов/.test(r.body.error ?? ''), `${r.status} ${r.body.error}`);
+r = await patchPost(peA, 999999999, 'Нет такой');
+check('несуществующую — 404', r.status === 404, `${r.status}`);
+
+console.log('\n— подписчики и подписки —');
+const flA = makeClient();
+const flB = makeClient();
+const flC = makeClient();
+const flD = makeClient();
+const userFlA = `fla_${stamp}`;
+const userFlB = `flb_${stamp}`;
+const userFlC = `flc_${stamp}`;
+const userFlD = `fld_${stamp}`;
+await legacySignUp(flA, userFlA, 'Автор');
+await legacySignUp(flB, userFlB, 'Бета');
+await legacySignUp(flC, userFlC, 'Гамма');
+await legacySignUp(flD, userFlD, 'Дельта');
+const flFollow = (client, who) => client(`/users/${who}/follow`, { method: 'PUT' });
+await flFollow(flB, userFlA);
+await flFollow(flC, userFlA);
+await flFollow(flA, userFlD);
+const namesOf = (r) => (r.body.users ?? []).map((u) => u.username).join(',');
+
+r = await guest(`/users/${userFlA}/followers`);
+check('подписчики — и гостю, свежие сверху', r.status === 200 && namesOf(r) === `${userFlC},${userFlB}` && r.body.nextCursor === null, JSON.stringify(r.body));
+check('у человека в списке — профиль без лишнего', typeof r.body.users?.[0]?.displayName === 'string' && !('email' in r.body.users[0]) && !('phone' in r.body.users[0]), JSON.stringify(r.body.users?.[0]));
+r = await guest(`/users/${userFlA}/following`);
+check('подписки', namesOf(r) === userFlD, JSON.stringify(r.body));
+r = await flB(`/users/${userFlA}/followers`);
+check('«вы подписаны» — глазами смотрящего', r.body.users?.find((u) => u.username === userFlC)?.followedByMe === false, JSON.stringify(r.body.users));
+await flFollow(flB, userFlC);
+r = await flB(`/users/${userFlA}/followers`);
+check('подписался — флаг в списке', r.body.users?.find((u) => u.username === userFlC)?.followedByMe === true, JSON.stringify(r.body.users));
+r = await guest(`/users/net_takogo_${stamp}/followers`);
+check('несуществующий — 404', r.status === 404, `${r.status}`);
+await flC(`/users/${userFlB}/block`, { method: 'PUT' });
+r = await flC(`/users/${userFlA}/followers`);
+check('того, с кем в блокировке, в списке нет', namesOf(r) === userFlC, JSON.stringify(r.body));
+await flD(`/users/${userFlA}/block`, { method: 'PUT' });
+r = await flD(`/users/${userFlA}/followers`);
+check('в блокировке с владельцем — списки пусты', r.status === 200 && r.body.users?.length === 0, JSON.stringify(r.body));
+
+// Постранично: ещё пятьдесят подписчиков прямо в базе — свежие сверху, по 50.
+const flOwner = legacyDb.prepare('SELECT id FROM users WHERE username = ?').get(userFlA).id;
+const flInsertUser = legacyDb.prepare(`INSERT INTO users (username, display_name, bio, email, password_hash, created_at) VALUES (?, ?, '', NULL, '', ?)`);
+const flInsertFollow = legacyDb.prepare('INSERT INTO follows (follower_id, followee_id, created_at) VALUES (?, ?, ?)');
+for (let i = 0; i < 50; i++) {
+  const id = Number(flInsertUser.run(`flp${i}_${stamp}`.slice(0, 20), `Подписчик ${i}`, new Date().toISOString()).lastInsertRowid);
+  flInsertFollow.run(id, flOwner, new Date().toISOString());
+}
+r = await guest(`/users/${userFlA}/followers`);
+const flPage1 = r.body;
+check('первая страница — 50 и курсор', flPage1.users?.length === 50 && typeof flPage1.nextCursor === 'number'
+  && flPage1.users[0].username === `flp49_${stamp}`.slice(0, 20), JSON.stringify({ n: flPage1.users?.length, first: flPage1.users?.[0]?.username, c: flPage1.nextCursor }));
+r = await guest(`/users/${userFlA}/followers?cursor=${flPage1.nextCursor}`);
+check('вторая — оставшиеся, без повторов', namesOf(r) === `${userFlC},${userFlB}` && r.body.nextCursor === null, JSON.stringify(r.body));
+
+console.log('\n— упоминания в ленте —');
+const pmA = makeClient();
+const pmB = makeClient();
+const pmC = makeClient();
+const pmD = makeClient();
+const userPmA = `pma_${stamp}`;
+const userPmB = `pmb_${stamp}`;
+const userPmC = `pmc_${stamp}`;
+const userPmD = `pmd_${stamp}`;
+await legacySignUp(pmA, userPmA, 'Автор');
+await legacySignUp(pmB, userPmB, 'Бета');
+await legacySignUp(pmC, userPmC, 'Гамма');
+await legacySignUp(pmD, userPmD, 'Дельта');
+const pmEvents = async (client) => (await client('/notifications')).body.notifications?.filter((n) => n.kind === 'post_mention') ?? [];
+
+r = await pmA('/posts', { method: 'POST', body: JSON.stringify({ body: `Проявляли с @${userPmB} и @${userPmC.toUpperCase()}. Пишите на a@${userPmD}.ru, @${userPmA} и @nobody_${stamp}` }) });
+const pmPost = r.body.post;
+let pmEv = await pmEvents(pmB);
+check('упомянутому — событие с цитатой записи', pmEv.length === 1 && pmEv[0].actor.username === userPmA && pmEv[0].post?.id === pmPost.id
+  && pmEv[0].post.excerpt.startsWith('Проявляли') && pmEv[0].comment === null, JSON.stringify(pmEv));
+check('логин в любом регистре', (await pmEvents(pmC)).length === 1, '');
+check('адрес почты и сам автор — не упоминание', (await pmEvents(pmD)).length === 0 && (await pmEvents(pmA)).length === 0, '');
+await pmA(`/posts/${pmPost.id}`, { method: 'PATCH', body: JSON.stringify({ body: `Проявляли с @${userPmB}, @${userPmC} и @${userPmD}` }) });
+check('правка — событие только новому', (await pmEvents(pmD)).length === 1 && (await pmEvents(pmB)).length === 1, '');
+
+r = await pmB(`/posts/${pmPost.id}/comments`, { method: 'POST', body: JSON.stringify({ body: `@${userPmA}, а @${userPmC} был?` }) });
+const pmComment = r.body.comment;
+check('автору записи — только «ответил вам», без второго события', (await pmEvents(pmA)).length === 0
+  && (await pmA('/notifications')).body.notifications?.some((n) => n.kind === 'comment' && n.comment?.id === pmComment.id), '');
+pmEv = await pmEvents(pmC);
+check('упомянутому в комментарии — событие с цитатой комментария', pmEv.length === 2 && pmEv[0].comment?.id === pmComment.id
+  && pmEv[0].comment.excerpt.includes('был?'), JSON.stringify(pmEv[0]));
+r = await pmC(`/posts/${pmPost.id}/comments`, { method: 'POST', body: JSON.stringify({ body: `@${userPmB} да`, replyTo: pmComment.id }) });
+check('тому, кому ответили, — только «ответил на ваш комментарий»', (await pmEvents(pmB)).length === 1, '');
+await pmC(`/users/${userPmA}/block`, { method: 'PUT' });
+// Блокировка сама гасит прежние непрочитанные события от заблокированного — считаем от неё.
+const pmAfterBlock = (await pmEvents(pmC)).length;
+await pmA('/posts', { method: 'POST', body: JSON.stringify({ body: `Снова @${userPmC}` }) });
+check('заблокировавшему упоминание не приходит', (await pmEvents(pmC)).length === pmAfterBlock, `${pmAfterBlock}`);
+// Двенадцать упомянутых — событие получают первые десять: упоминание не рассылка.
+const pmMany = Array.from({ length: 12 }, (_, i) => `pmm${i}_${stamp}`);
+const pmInsert = legacyDb.prepare(`INSERT INTO users (username, display_name, bio, email, password_hash, created_at) VALUES (?, ?, '', NULL, '', ?)`);
+for (const name of pmMany) pmInsert.run(name, name, new Date().toISOString());
+r = await pmA('/posts', { method: 'POST', body: JSON.stringify({ body: pmMany.map((n) => '@' + n).join(' ') }) });
+const pmManyEvents = legacyDb.prepare(`SELECT COUNT(*) AS n FROM notifications WHERE kind = 'post_mention' AND post_id = ?`).get(r.body.post.id).n;
+check('двенадцать упомянутых — событий десять, запись опубликована', r.status === 201 && pmManyEvents === 10, `${r.status} ${pmManyEvents}`);
+
+console.log('\n— несколько фото в записи —');
+const gaA = makeClient();
+const userGaA = `gala_${stamp}`;
+await legacySignUp(gaA, userGaA, 'Фотограф');
+const galleryForm = (files, fields = {}) => {
+  const fd = new FormData();
+  for (const [buf, name, type] of files) fd.append('media', new Blob([buf], { type }), name);
+  for (const [k, val] of Object.entries(fields)) fd.append(k, String(val));
+  return fd;
+};
+const three = [[PNG, 'первый.png', 'image/png'], [PNG, 'второй.png', 'image/png'], [PNG, 'третий.png', 'image/png']];
+r = await gaA('/posts', { method: 'POST', body: galleryForm(three, { body: 'Три кадра' }) });
+const gaPost = r.body.post;
+check('три снимка — одна запись с галереей по порядку', r.status === 201 && gaPost?.gallery?.length === 3
+  && gaPost.gallery.map((m) => m.name).join() === 'первый.png,второй.png,третий.png' && gaPost.gallery.every((m) => m.type === 'image'),
+  `${r.status} ${JSON.stringify(r.body.post?.gallery ?? r.body)}`);
+check('media — первый снимок, как раньше', gaPost?.media?.url === gaPost?.gallery?.[0].url, JSON.stringify(gaPost?.media));
+r = await guest(`/posts/${gaPost.id}`);
+check('галерея видна и в отдельной записи', r.body.post?.gallery?.length === 3, JSON.stringify(r.body.post?.gallery));
+raw = await fetch(BASE.replace('/api', '') + gaPost.gallery[2].url);
+check('третий снимок отдаётся', raw.status === 200, `${raw.status}`);
+const eleven = Array.from({ length: 11 }, (_, i) => [PNG, `${i}.png`, 'image/png']);
+r = await gaA('/posts', { method: 'POST', body: galleryForm(eleven) });
+check('одиннадцать файлов — 400', r.status === 400 && /не больше десяти/.test(r.body.error ?? ''), `${r.status} ${r.body.error}`);
+r = await gaA('/posts', { method: 'POST', body: galleryForm([[PNG, 'кадр.png', 'image/png'], [MP3_HEAD, 'трек.mp3', 'audio/mpeg']]) });
+check('аудио в галерее — 400: в галерее только фото и видео', r.status === 400, `${r.status}`);
+r = await gaA('/posts', { method: 'POST', body: galleryForm([[MP3_HEAD, 'трек.mp3', 'audio/mpeg']], { body: 'Трек' }) });
+check('одно аудио — по-прежнему можно', r.status === 201 && r.body.post?.gallery?.length === 1 && r.body.post.gallery[0].type === 'audio', `${r.status}`);
+r = await gaA('/posts', { method: 'POST', body: JSON.stringify({ body: 'Только текст' }) });
+check('без файлов — пустая галерея', r.body.post?.gallery?.length === 0 && r.body.post.media === null, JSON.stringify(r.body.post));
+r = await gaA(`/posts/${gaPost.id}`, { method: 'DELETE' });
+raw = await fetch(BASE.replace('/api', '') + gaPost.gallery[2].url);
+check('удалили запись — файлы всех снимков стёрты', r.status === 200 && raw.status === 404, `${r.status} ${raw.status}`);
+
+console.log('\n— репосты и цитаты —');
+const rpA = makeClient();
+const rpB = makeClient();
+const rpC = makeClient();
+const userRpA = `rpa_${stamp}`;
+const userRpB = `rpb_${stamp}`;
+const userRpC = `rpc_${stamp}`;
+await legacySignUp(rpA, userRpA, 'Автор');
+await legacySignUp(rpB, userRpB, 'Репостящий');
+await legacySignUp(rpC, userRpC, 'Третий');
+r = await rpA('/posts', { method: 'POST', body: JSON.stringify({ body: 'Проявил первую плёнку' }) });
+const rpOrig = r.body.post;
+check('новая запись — без репостов', rpOrig.repostCount === 0 && rpOrig.repostedByMe === false && rpOrig.shared === null, JSON.stringify(rpOrig));
+
+r = await guest(`/posts/${rpOrig.id}/repost`, { method: 'PUT' });
+check('репост — гостю 401', r.status === 401, `${r.status}`);
+r = await rpB(`/posts/${rpOrig.id}/repost`, { method: 'PUT' });
+check('репост: счётчик 1, «вы сделали репост»', r.status === 200 && r.body.repostCount === 1 && r.body.repostedByMe === true && r.body.postId === rpOrig.id, JSON.stringify(r.body));
+r = await rpB(`/posts/${rpOrig.id}/repost`, { method: 'PUT' });
+check('повторный репост — не ошибка и не второй', r.status === 200 && r.body.repostCount === 1, JSON.stringify(r.body));
+r = await rpB(`/posts?author=${userRpB}`);
+const rpRow = r.body.posts?.[0];
+check('репост — в ленте репостящего, с оригиналом внутри', rpRow?.shared?.kind === 'repost' && rpRow.shared.post?.id === rpOrig.id
+  && rpRow.shared.post.body === 'Проявил первую плёнку' && rpRow.shared.post.repostedByMe === true && rpRow.body === '', JSON.stringify(rpRow));
+r = await rpB(`/posts/${rpRow.id}/repost`, { method: 'PUT' });
+check('репост репоста — репост оригинала', r.status === 200 && r.body.postId === rpOrig.id && r.body.repostCount === 1, JSON.stringify(r.body));
+r = await rpB(`/posts/${rpRow.id}`, { method: 'PATCH', body: JSON.stringify({ body: 'Допишу' }) });
+check('репост не правится — 400', r.status === 400, `${r.status}`);
+r = await rpA('/notifications');
+let rpEvents = r.body.notifications.filter((x) => x.kind === 'repost');
+check('автору — одно событие о репосте', rpEvents.length === 1 && rpEvents[0].post?.id === rpOrig.id && rpEvents[0].actor.username === userRpB, JSON.stringify(rpEvents));
+
+r = await rpB('/posts', { method: 'POST', body: JSON.stringify({ body: `Согласен, @${userRpA}`, quoteOf: rpOrig.id }) });
+const rpQuote = r.body.post;
+check('цитата — своя запись с оригиналом', r.status === 201 && rpQuote.shared?.kind === 'quote' && rpQuote.shared.post?.id === rpOrig.id, JSON.stringify(r.body));
+r = await rpA('/notifications');
+const quoteEvents = r.body.notifications.filter((x) => x.kind === 'quote');
+check('процитированному — событие с текстом цитаты, без второго «упомянул»', quoteEvents.length === 1 && quoteEvents[0].post?.id === rpQuote.id
+  && !r.body.notifications.some((x) => x.kind === 'post_mention' && x.post?.id === rpQuote.id), JSON.stringify(r.body.notifications.slice(0, 3)));
+r = await guest(`/posts/${rpOrig.id}`);
+check('счётчик — репост и цитата вместе', r.body.post?.repostCount === 2 && r.body.post.repostedByMe === false, JSON.stringify(r.body.post));
+r = await rpB('/posts', { method: 'POST', body: JSON.stringify({ body: 'Через репост', quoteOf: rpRow.id }) });
+check('цитата репоста — цитата оригинала', r.status === 201 && r.body.post?.shared?.post?.id === rpOrig.id, JSON.stringify(r.body.post?.shared));
+r = await rpB('/posts', { method: 'POST', body: JSON.stringify({ body: 'В пустоту', quoteOf: 99999999 }) });
+check('цитата несуществующей — 404', r.status === 404, `${r.status}`);
+r = await rpB('/posts', { method: 'POST', body: JSON.stringify({ body: '', quoteOf: rpOrig.id }) });
+check('пустая цитата — 400', r.status === 400, `${r.status}`);
+
+r = await rpB(`/posts/${rpOrig.id}/repost`, { method: 'DELETE' });
+check('отмена репоста: репоста нет, цитаты остались', r.status === 200 && r.body.repostedByMe === false && r.body.repostCount === 2, JSON.stringify(r.body));
+r = await guest(`/posts/${rpRow.id}`);
+check('отменённый репост — 404', r.status === 404, `${r.status}`);
+r = await rpA('/notifications');
+check('отмена уносит непрочитанное событие', !r.body.notifications.some((x) => x.kind === 'repost'), JSON.stringify(r.body.notifications.map((x) => x.kind)));
+r = await rpB(`/posts/${rpOrig.id}/repost`, { method: 'PUT' });
+const rpAgain = (await rpB(`/posts?author=${userRpB}`)).body.posts.find((x) => x.shared?.kind === 'repost');
+r = await rpB(`/posts/${rpAgain.id}`, { method: 'DELETE' });
+check('удалить свой репост как запись — тоже отмена', r.status === 200, `${r.status}`);
+r = await guest(`/posts/${rpOrig.id}`);
+check('после удаления репоста счётчик честный', r.body.post?.repostCount === 2, JSON.stringify(r.body.post?.repostCount));
+
+// Блокировка: репост записи того, с кем смотрящий в блокировке, не виден.
+r = await rpC('/posts', { method: 'POST', body: JSON.stringify({ body: 'Запись третьего' }) });
+const rpCPost = r.body.post;
+await rpB(`/posts/${rpCPost.id}/repost`, { method: 'PUT' });
+await rpB('/posts', { method: 'POST', body: JSON.stringify({ body: 'Цитирую третьего', quoteOf: rpCPost.id }) });
+await rpA(`/users/${userRpC}/block`, { method: 'PUT' });
+r = await rpA(`/posts?author=${userRpB}`);
+check('заблокировал автора — его репоста в чужой ленте нет', !r.body.posts.some((x) => x.shared?.kind === 'repost' && x.shared.post?.id === rpCPost.id)
+  && !r.body.posts.some((x) => x.shared?.kind === 'repost' && x.shared.post === null), JSON.stringify(r.body.posts.map((x) => x.shared?.kind ?? x.body)));
+const quoteOfBlocked = r.body.posts.find((x) => x.body === 'Цитирую третьего');
+check('цитата заблокированного — «запись недоступна»', quoteOfBlocked?.shared?.kind === 'quote' && quoteOfBlocked.shared.post === null, JSON.stringify(quoteOfBlocked?.shared));
+r = await rpB(`/users/${userRpB}`);
+const rpBCountSelf = r.body.user?.postCount ?? r.body.postCount;
+r = await rpA(`/users/${userRpB}`);
+const rpBCountForA = r.body.user?.postCount ?? r.body.postCount;
+check('счётчик записей профиля — без скрытого репоста', rpBCountSelf - rpBCountForA === 1, `${rpBCountSelf} ${rpBCountForA}`);
+r = await rpA(`/posts/${rpCPost.id}/repost`, { method: 'PUT' });
+check('репост записи заблокированного — 404', r.status === 404, `${r.status}`);
+await rpA(`/users/${userRpC}/block`, { method: 'DELETE' });
+
+// Удалили оригинал: репосты ушли каскадом, цитаты остались без него.
+await rpB(`/posts/${rpOrig.id}/repost`, { method: 'PUT' });
+const rpLast = (await rpB(`/posts?author=${userRpB}`)).body.posts.find((x) => x.shared?.kind === 'repost' && x.shared.post?.id === rpOrig.id);
+r = await rpA(`/posts/${rpOrig.id}`, { method: 'DELETE' });
+check('автор удалил оригинал', r.status === 200, `${r.status}`);
+r = await guest(`/posts/${rpLast.id}`);
+check('репост удалённой записи исчез', r.status === 404, `${r.status}`);
+r = await guest(`/posts/${rpQuote.id}`);
+check('цитата удалённой — осталась, «запись недоступна»', r.status === 200 && r.body.post?.shared?.kind === 'quote' && r.body.post.shared.post === null, JSON.stringify(r.body.post?.shared));
+raw = await rpB.raw('/api/account/export');
+const rpDump = JSON.parse(await raw.text());
+check('выгрузка: у цитаты — ссылка на оригинал', rpDump.posts?.some((x) => x.quoteOf === rpOrig.id && x.repostOf === null), JSON.stringify(rpDump.posts?.slice(0, 3)));
+
+console.log('\n— хэштеги —');
+const htA = makeClient();
+const htB = makeClient();
+const userHtA = `hta_${stamp}`;
+const userHtB = `htb_${stamp}`;
+await legacySignUp(htA, userHtA, 'Тегирующий');
+await legacySignUp(htB, userHtB, 'Блокирующий');
+// Тег уникален для прогона: популярные за неделю копятся от прогона к прогону.
+const htTag = `плёнка${stamp}`;
+const htKey = htTag.replace(/ё/g, 'е');
+r = await htA('/posts', { method: 'POST', body: JSON.stringify({ body: `Проявил #${htTag.toUpperCase()} и #ночь${stamp}, а ещё a#b${stamp}, #1 и site.ru/#якорь${stamp}` }) });
+const htPost = r.body.post;
+r = await guest(`/posts?tag=${encodeURIComponent(htKey)}`);
+check('лента тега — запись есть, регистр и «ё» не важны', r.status === 200 && r.body.posts.length === 1 && r.body.posts[0].id === htPost.id, `${r.status} ${JSON.stringify(r.body.posts?.map((x) => x.id))}`);
+r = await guest(`/posts?tag=${encodeURIComponent('#' + htTag.toUpperCase())}`);
+check('тег с решёткой и заглавными — тот же', r.body.posts?.length === 1, JSON.stringify(r.body));
+r = await guest(`/posts?tag=${encodeURIComponent('ночь' + stamp)}`);
+check('второй тег записи', r.body.posts?.length === 1, JSON.stringify(r.body));
+r = await guest(`/posts?tag=${encodeURIComponent('b' + stamp)}`);
+check('a#b — не тег', r.body.posts?.length === 0, JSON.stringify(r.body));
+r = await guest(`/posts?tag=${encodeURIComponent('якорь' + stamp)}`);
+check('якорь адреса — не тег', r.body.posts?.length === 0, JSON.stringify(r.body));
+r = await guest('/posts?tag=1');
+check('«#1» — номер, не тег: 400', r.status === 400, `${r.status}`);
+r = await guest(`/tags/${encodeURIComponent(htKey)}`);
+check('шапка тега: подпись с «ё» и число записей', r.status === 200 && r.body.label === htTag && r.body.count === 1 && r.body.tag === htKey, JSON.stringify(r.body));
+r = await guest('/tags/trending');
+check('популярные за неделю — тег есть', r.status === 200 && r.body.tags.some((x) => x.tag === htKey && x.label === htTag && x.count === 1), JSON.stringify(r.body.tags?.slice(0, 3)));
+
+r = await htA(`/posts/${htPost.id}`, { method: 'PATCH', body: JSON.stringify({ body: `Проявил #${htTag}` }) });
+r = await guest(`/posts?tag=${encodeURIComponent('ночь' + stamp)}`);
+check('правка убрала тег — записи в нём нет', r.body.posts?.length === 0, JSON.stringify(r.body));
+r = await guest(`/posts?tag=${encodeURIComponent(htKey)}`);
+check('оставшийся тег на месте', r.body.posts?.length === 1, JSON.stringify(r.body));
+
+const manyTags = Array.from({ length: 12 }, (_, i) => `#т${i}x${stamp}`).join(' ');
+await htA('/posts', { method: 'POST', body: JSON.stringify({ body: manyTags }) });
+r = await guest(`/posts?tag=${encodeURIComponent('т9x' + stamp)}`);
+const tenth = r.body.posts?.length;
+r = await guest(`/posts?tag=${encodeURIComponent('т10x' + stamp)}`);
+check('тегов у записи — не больше десяти', tenth === 1 && r.body.posts?.length === 0, `${tenth} ${r.body.posts?.length}`);
+
+await htB(`/users/${userHtA}/block`, { method: 'PUT' });
+r = await htB(`/posts?tag=${encodeURIComponent(htKey)}`);
+check('заблокированный автор — в ленте тега его записей нет', r.body.posts?.length === 0, JSON.stringify(r.body));
+r = await htB(`/tags/${encodeURIComponent(htKey)}`);
+check('и в числе записей тега — тоже', r.body.count === 0, JSON.stringify(r.body));
+r = await htB('/tags/trending');
+check('и в популярных', !r.body.tags.some((x) => x.tag === htKey), JSON.stringify(r.body.tags?.slice(0, 3)));
+await htB(`/users/${userHtA}/block`, { method: 'DELETE' });
+
+await htA(`/posts/${htPost.id}`, { method: 'DELETE' });
+r = await guest(`/tags/${encodeURIComponent(htKey)}`);
+check('удалили запись — тег пуст', r.body.count === 0, JSON.stringify(r.body));
+r = await guest('/tags/' + encodeURIComponent('#!'));
+check('мусор вместо тега — 400', r.status === 400, `${r.status}`);
+
+console.log('\n— закреплённая запись —');
+const pnA = makeClient();
+const pnB = makeClient();
+const userPnA = `pna_${stamp}`;
+const userPnB = `pnb_${stamp}`;
+await legacySignUp(pnA, userPnA, 'Закрепляющий');
+await legacySignUp(pnB, userPnB, 'Сосед');
+const pnFirst = (await pnA('/posts', { method: 'POST', body: JSON.stringify({ body: 'Главное обо мне' }) })).body.post;
+const pnSecond = (await pnA('/posts', { method: 'POST', body: JSON.stringify({ body: 'Ещё важнее' }) })).body.post;
+r = await guest(`/users/${userPnA}`);
+check('без закрепления — pinnedPost: null', r.status === 200 && r.body.pinnedPost === null, JSON.stringify(r.body.pinnedPost));
+r = await guest(`/posts/${pnFirst.id}/pin`, { method: 'PUT' });
+check('закрепить — гостю 401', r.status === 401, `${r.status}`);
+r = await pnA(`/posts/${pnFirst.id}/pin`, { method: 'PUT' });
+check('закрепить свою', r.status === 200 && r.body.pinned === true, JSON.stringify(r.body));
+r = await guest(`/users/${userPnA}`);
+check('профиль отдаёт закреплённую запись', r.body.pinnedPost?.id === pnFirst.id && r.body.pinnedPost.pinned === true, JSON.stringify(r.body.pinnedPost));
+r = await guest(`/posts?author=${userPnA}`);
+check('в ленте у записи флаг pinned', r.body.posts.find((x) => x.id === pnFirst.id)?.pinned === true
+  && r.body.posts.find((x) => x.id === pnSecond.id)?.pinned === false, JSON.stringify(r.body.posts.map((x) => [x.id, x.pinned])));
+r = await pnA(`/posts/${pnSecond.id}/pin`, { method: 'PUT' });
+r = await guest(`/users/${userPnA}`);
+check('новое закрепление заменяет старое', r.body.pinnedPost?.id === pnSecond.id, JSON.stringify(r.body.pinnedPost?.id));
+r = await guest(`/posts/${pnFirst.id}`);
+check('прежняя больше не закреплена', r.body.post?.pinned === false, JSON.stringify(r.body.post?.pinned));
+r = await pnB(`/posts/${pnSecond.id}/pin`, { method: 'PUT' });
+check('чужую — 403', r.status === 403, `${r.status}`);
+await pnA(`/posts/${pnSecond.id}/repost`, { method: 'PUT' });
+const pnRepost = (await pnA(`/posts?author=${userPnA}`)).body.posts.find((x) => x.shared?.kind === 'repost');
+r = await pnA(`/posts/${pnRepost.id}/pin`, { method: 'PUT' });
+check('репост — 400', r.status === 400, `${r.status}`);
+r = await pnA(`/posts/${pnFirst.id}/pin`, { method: 'DELETE' });
+r = await guest(`/users/${userPnA}`);
+check('снять незакреплённую — закреплённая на месте', r.body.pinnedPost?.id === pnSecond.id, JSON.stringify(r.body.pinnedPost?.id));
+await pnB(`/users/${userPnA}/block`, { method: 'PUT' });
+r = await pnB(`/users/${userPnA}`);
+check('заблокированный — без закреплённой', r.status === 200 && r.body.pinnedPost === null, JSON.stringify(r.body.pinnedPost));
+await pnB(`/users/${userPnA}/block`, { method: 'DELETE' });
+raw = await pnA.raw('/api/account/export');
+check('выгрузка: id закреплённой', JSON.parse(await raw.text()).profile?.pinnedPostId === pnSecond.id, 'pinnedPostId');
+r = await pnA(`/posts/${pnSecond.id}/pin`, { method: 'DELETE' });
+r = await guest(`/users/${userPnA}`);
+check('открепить', r.body.pinnedPost === null, JSON.stringify(r.body.pinnedPost));
+await pnA(`/posts/${pnFirst.id}/pin`, { method: 'PUT' });
+await pnA(`/posts/${pnFirst.id}`, { method: 'DELETE' });
+r = await guest(`/users/${userPnA}`);
+check('удалили закреплённую — закрепление снято', r.status === 200 && r.body.pinnedPost === null, JSON.stringify(r.body.pinnedPost));
+
+console.log('\n— кого почитать —');
+const sgMe = makeClient();
+const sgVia = makeClient();
+const sgTarget = makeClient();
+const sgSilent = makeClient();
+const sgBlocked = makeClient();
+const userSgMe = `sgme_${stamp}`;
+const userSgVia = `sgvia_${stamp}`;
+const userSgTarget = `sgtg_${stamp}`;
+const userSgSilent = `sgsl_${stamp}`;
+const userSgBlocked = `sgbl_${stamp}`;
+await legacySignUp(sgMe, userSgMe, 'Смотрящий');
+await legacySignUp(sgVia, userSgVia, 'Посредник');
+await legacySignUp(sgTarget, userSgTarget, 'Интересный');
+await legacySignUp(sgSilent, userSgSilent, 'Молчун');
+await legacySignUp(sgBlocked, userSgBlocked, 'Неприятный');
+await sgVia('/posts', { method: 'POST', body: JSON.stringify({ body: 'Пишу иногда' }) });
+await sgTarget('/posts', { method: 'POST', body: JSON.stringify({ body: 'Пишу интересное' }) });
+await sgBlocked('/posts', { method: 'POST', body: JSON.stringify({ body: 'Пишу неприятное' }) });
+await sgMe(`/users/${userSgVia}/follow`, { method: 'PUT' });
+await sgVia(`/users/${userSgTarget}/follow`, { method: 'PUT' });
+await sgVia(`/users/${userSgSilent}/follow`, { method: 'PUT' });
+await sgVia(`/users/${userSgBlocked}/follow`, { method: 'PUT' });
+await sgMe(`/users/${userSgBlocked}/block`, { method: 'PUT' });
+r = await sgMe('/users/suggestions');
+const sgNames = (r.body.users ?? []).map((x) => x.username);
+check('кого почитать: первым — кого читают ваши подписки, с подписью', r.status === 200 && r.body.users[0]?.username === userSgTarget
+  && r.body.users[0].mutualCount === 1 && r.body.users[0].mutualName === 'Посредник' && r.body.users[0].followedByMe === false, JSON.stringify(r.body.users?.[0]));
+check('не больше пяти; без себя и тех, на кого уже подписаны', sgNames.length <= 5 && !sgNames.includes(userSgMe) && !sgNames.includes(userSgVia), JSON.stringify(sgNames));
+check('без тех, кто ничего не писал, и без заблокированных', !sgNames.includes(userSgSilent) && !sgNames.includes(userSgBlocked), JSON.stringify(sgNames));
+await sgMe(`/users/${userSgTarget}/follow`, { method: 'PUT' });
+r = await sgMe('/users/suggestions');
+check('подписались — из подсказок ушёл', !r.body.users.some((x) => x.username === userSgTarget), JSON.stringify(r.body.users.map((x) => x.username)));
+r = await guest('/users/suggestions');
+check('гостю — самые читаемые, без «читают ваши подписки»', r.status === 200 && r.body.users.length > 0 && r.body.users.length <= 5
+  && r.body.users.every((x) => x.mutualCount === 0 && x.mutualName === null), JSON.stringify(r.body.users?.slice(0, 2)));
+
+console.log('\n— закрытый профиль —');
+const prO = makeClient();
+const prF = makeClient();
+const prR = makeClient();
+const prT = makeClient();
+const prU = makeClient();
+const prV = makeClient();
+const prM = makeClient();
+const userPrO = `pro_${stamp}`;
+const userPrF = `prf_${stamp}`;
+const userPrR = `prr_${stamp}`;
+const userPrT = `prt_${stamp}`;
+const userPrU = `pru_${stamp}`;
+const userPrV = `prv_${stamp}`;
+const userPrM = `prm_${stamp}`;
+await legacySignUp(prO, userPrO, 'Закрытый');
+await legacySignUp(prF, userPrF, 'Давний подписчик');
+await legacySignUp(prR, userPrR, 'Просящий');
+await legacySignUp(prT, userPrT, 'Отклонённый');
+await legacySignUp(prU, userPrU, 'Ждущий');
+await legacySignUp(prV, userPrV, 'Заблокированный');
+await legacySignUp(prM, userPrM, 'Упомянутый');
+const prWord = `тайна${stamp}`;
+const prPost = (await prO('/posts', { method: 'POST', body: JSON.stringify({ body: `Закрытая ${prWord} #тайна${stamp}` }) })).body.post;
+await prO(`/posts/${prPost.id}/pin`, { method: 'PUT' });
+await prF(`/users/${userPrO}/follow`, { method: 'PUT' });
+
+r = await prO('/account/private', { method: 'PUT', body: JSON.stringify({ private: 'да' }) });
+check('закрыть профиль: не булево — 400', r.status === 400, `${r.status}`);
+r = await prO('/account/private', { method: 'PUT', body: JSON.stringify({ private: true }) });
+check('закрыть профиль', r.status === 200 && r.body.privateProfile === true, JSON.stringify(r.body));
+r = await prO('/account');
+check('настройка видна в аккаунте', r.body.privateProfile === true, JSON.stringify(r.body.privateProfile));
+
+r = await guest(`/users/${userPrO}`);
+check('гость: профиль открыт, записи — нет; закреплённой не видно', r.status === 200 && r.body.user.private === true && r.body.user.canSeePosts === false
+  && r.body.user.postCount === 1 && r.body.pinnedPost === null, JSON.stringify({ u: r.body.user, p: r.body.pinnedPost }));
+r = await guest(`/posts?author=${userPrO}`);
+check('гость: лента закрытого пуста', r.body.posts?.length === 0, JSON.stringify(r.body.posts?.length));
+r = await guest(`/posts/${prPost.id}`);
+check('гость: запись — 404', r.status === 404, `${r.status}`);
+r = await guest(`/posts/${prPost.id}/comments`);
+check('гость: тред — 404', r.status === 404, `${r.status}`);
+r = await guest(`/users/${userPrO}/archive`);
+check('гость: архив пуст', r.body.total === 0, JSON.stringify(r.body));
+r = await guest(`/search/posts?q=${encodeURIComponent(prWord)}`);
+check('гость: поиск закрытую не находит', r.body.posts?.length === 0, JSON.stringify(r.body.posts?.length));
+r = await guest(`/tags/${encodeURIComponent('тайна' + stamp)}`);
+check('гость: в теге закрытой нет', r.body.count === 0, JSON.stringify(r.body));
+r = await prF(`/posts?author=${userPrO}`);
+check('давний подписчик видит записи', r.body.posts?.length === 1, JSON.stringify(r.body.posts?.length));
+r = await prF(`/users/${userPrO}`);
+check('у подписчика canSeePosts и закреплённая', r.body.user.canSeePosts === true && r.body.pinnedPost?.id === prPost.id && r.body.pinnedPost.author.private === true, JSON.stringify(r.body.pinnedPost?.author));
+
+r = await prR(`/users/${userPrO}/follow`, { method: 'PUT' });
+check('подписка на закрытый — заявка', r.status === 200 && r.body.requested === true && r.body.followedByMe === false, JSON.stringify(r.body));
+await prR(`/users/${userPrO}/follow`, { method: 'PUT' });
+r = await prR(`/users/${userPrO}`);
+check('у заявителя requestedByMe, записей не видно', r.body.user.requestedByMe === true && r.body.user.canSeePosts === false, JSON.stringify(r.body.user));
+r = await prR(`/posts/${prPost.id}/like`, { method: 'PUT' });
+const prLike = r.status;
+r = await prR(`/posts/${prPost.id}/comments`, { method: 'POST', body: JSON.stringify({ body: 'Можно?' }) });
+const prComment = r.status;
+r = await prR(`/posts/${prPost.id}/bookmark`, { method: 'PUT' });
+check('до одобрения: отметка, ответ и закладка — 404', prLike === 404 && prComment === 404 && r.status === 404, `${prLike} ${prComment} ${r.status}`);
+r = await prO('/users/me/follow-requests');
+check('владелец видит заявку', r.status === 200 && r.body.users.some((x) => x.username === userPrR && x.requestedAt), JSON.stringify(r.body.users));
+r = await prO('/notifications');
+check('владельцу — одно событие «просит подписаться»', r.body.notifications.filter((x) => x.kind === 'follow_request' && x.actor.username === userPrR).length === 1, JSON.stringify(r.body.notifications.map((x) => x.kind)));
+await prR(`/users/${userPrO}/follow`, { method: 'DELETE' });
+r = await prO('/users/me/follow-requests');
+const prAfterCancel = r.body.users.some((x) => x.username === userPrR);
+r = await prO('/notifications');
+check('отозвал заявку — её и непрочитанного события нет', !prAfterCancel && !r.body.notifications.some((x) => x.kind === 'follow_request' && x.actor.username === userPrR), `${prAfterCancel}`);
+await prR(`/users/${userPrO}/follow`, { method: 'PUT' });
+r = await prO(`/users/me/follow-requests/${userPrR}/accept`, { method: 'POST' });
+check('принять заявку', r.status === 200 && r.body.followerCount === 2, JSON.stringify(r.body));
+r = await prR('/notifications');
+check('заявителю — «принял(а) вашу заявку»', r.body.notifications.some((x) => x.kind === 'follow_accept' && x.actor.username === userPrO), JSON.stringify(r.body.notifications.map((x) => x.kind)));
+r = await prR(`/posts?author=${userPrO}`);
+check('после одобрения записи видны', r.body.posts?.length === 1, JSON.stringify(r.body.posts?.length));
+r = await prO(`/users/me/follow-requests/${userPrR}/accept`, { method: 'POST' });
+check('принять несуществующую заявку — 404', r.status === 404, `${r.status}`);
+
+r = await prF(`/posts/${prPost.id}/repost`, { method: 'PUT' });
+const prRepost = r.status;
+r = await prF('/posts', { method: 'POST', body: JSON.stringify({ body: 'Цитирую', quoteOf: prPost.id }) });
+check('закрытую запись не репостят и не цитируют — 403', prRepost === 403 && r.status === 403, `${prRepost} ${r.status}`);
+await prO('/posts', { method: 'POST', body: JSON.stringify({ body: `Привет, @${userPrM} и @${userPrF}` }) });
+r = await prM('/notifications');
+const prMentionStranger = r.body.notifications.some((x) => x.kind === 'post_mention');
+r = await prF('/notifications');
+check('упоминание в закрытой — только тем, кто её видит', !prMentionStranger && r.body.notifications.some((x) => x.kind === 'post_mention' && x.actor.username === userPrO), `${prMentionStranger}`);
+
+await prT(`/users/${userPrO}/follow`, { method: 'PUT' });
+r = await prO(`/users/me/follow-requests/${userPrT}`, { method: 'DELETE' });
+const prDecline = r.status;
+r = await prT(`/users/${userPrO}`);
+const prTNotes = (await prT('/notifications')).body.notifications;
+check('отклонить: заявки нет, подписки нет, события нет', prDecline === 200 && r.body.user.requestedByMe === false && r.body.user.followedByMe === false
+  && !prTNotes.some((x) => x.kind === 'follow_accept'), `${prDecline} ${JSON.stringify(r.body.user)}`);
+r = await prO(`/users/me/followers/${userPrF}`, { method: 'DELETE' });
+const prRemoved = r.status;
+r = await prF(`/posts?author=${userPrO}`);
+check('убрать подписчика — записи ему больше не видны', prRemoved === 200 && r.body.posts?.length === 0, `${prRemoved} ${r.body.posts?.length}`);
+await prV(`/users/${userPrO}/follow`, { method: 'PUT' });
+await prO(`/users/${userPrV}/block`, { method: 'PUT' });
+r = await prO('/users/me/follow-requests');
+check('блокировка снимает заявку', !r.body.users.some((x) => x.username === userPrV), JSON.stringify(r.body.users.map((x) => x.username)));
+await prO(`/users/${userPrV}/block`, { method: 'DELETE' });
+raw = await prO.raw('/api/account/export');
+check('выгрузка: флаг закрытого профиля', JSON.parse(await raw.text()).profile?.privateProfile === true, 'privateProfile');
+
+await prU(`/users/${userPrO}/follow`, { method: 'PUT' });
+r = await prO('/account/private', { method: 'PUT', body: JSON.stringify({ private: false }) });
+check('открыть профиль — ждущие заявки приняты', r.status === 200 && r.body.privateProfile === false && r.body.accepted === 1, JSON.stringify(r.body));
+r = await prU(`/users/${userPrO}`);
+check('ждавший теперь подписчик', r.body.user.followedByMe === true && r.body.user.requestedByMe === false, JSON.stringify(r.body.user));
+r = await guest(`/posts/${prPost.id}`);
+check('открытый профиль — запись снова видна гостю', r.status === 200, `${r.status}`);
+r = await prT(`/users/${userPrO}/follow`, { method: 'PUT' });
+check('у открытого — обычная подписка', r.body.followedByMe === true && !r.body.requested, JSON.stringify(r.body));
+
+console.log('\n— отложенные записи —');
+const spA = makeClient();
+const spB = makeClient();
+const userSpA = `spa_${stamp}`;
+const userSpB = `spb_${stamp}`;
+await legacySignUp(spA, userSpA, 'Планирующий');
+await legacySignUp(spB, userSpB, 'Упомянутый в анонсе');
+const inHour = () => new Date(Date.now() + 60 * 60_000).toISOString();
+r = await guest('/posts/scheduled');
+check('очередь записей — гостю 401', r.status === 401, `${r.status}`);
+r = await spA('/posts/scheduled', { method: 'POST', body: JSON.stringify({ body: 'В прошлое', sendAt: new Date(Date.now() - 60_000).toISOString() }) });
+const spPast = r.status;
+r = await spA('/posts/scheduled', { method: 'POST', body: JSON.stringify({ body: 'Мусор', sendAt: 'завтра' }) });
+const spJunk = r.status;
+r = await spA('/posts/scheduled', { method: 'POST', body: JSON.stringify({ body: 'Через два года', sendAt: new Date(Date.now() + 2 * 365 * 864e5).toISOString() }) });
+const spFar = r.status;
+r = await spA('/posts/scheduled', { method: 'POST', body: JSON.stringify({ body: '   ', sendAt: inHour() }) });
+check('прошлое, мусор, дальше года и пустой текст — 400', spPast === 400 && spJunk === 400 && spFar === 400 && r.status === 400, `${spPast} ${spJunk} ${spFar} ${r.status}`);
+r = await spA('/posts/scheduled', { method: 'POST', body: JSON.stringify({ body: `Анонс #анонс${stamp} для @${userSpB}`, sendAt: inHour() }) });
+const spOne = r.body.scheduled;
+check('отложить запись', r.status === 201 && spOne?.id && spOne.body.startsWith('Анонс'), JSON.stringify(r.body));
+r = await spA(`/posts?author=${userSpA}`);
+check('до срока в ленте её нет', r.body.posts?.length === 0, JSON.stringify(r.body.posts?.length));
+r = await spB('/posts/scheduled');
+check('чужая очередь не видна', r.status === 200 && r.body.scheduled.length === 0, JSON.stringify(r.body));
+r = await spB(`/posts/scheduled/${spOne.id}`, { method: 'DELETE' });
+check('чужую удалить — 404', r.status === 404, `${r.status}`);
+const spLater = new Date(Date.now() + 2 * 60 * 60_000).toISOString();
+r = await spA(`/posts/scheduled/${spOne.id}`, { method: 'PATCH', body: JSON.stringify({ sendAt: spLater }) });
+check('перенести время', r.status === 200 && r.body.scheduled.sendAt === spLater, JSON.stringify(r.body));
+r = await spA(`/posts/scheduled/${spOne.id}`, { method: 'PATCH', body: JSON.stringify({ sendAt: new Date(Date.now() - 1000).toISOString() }) });
+check('перенести в прошлое — 400', r.status === 400, `${r.status}`);
+r = await spA(`/posts/scheduled/${spOne.id}/publish`, { method: 'POST' });
+check('опубликовать сейчас — запись в ответе', r.status === 201 && r.body.post?.body.startsWith('Анонс') && r.body.post.author.username === userSpA, JSON.stringify(r.body));
+r = await spA('/posts/scheduled');
+check('очередь опустела', r.body.scheduled.length === 0, JSON.stringify(r.body));
+r = await guest(`/posts?tag=${encodeURIComponent('анонс' + stamp)}`);
+check('у опубликованной — тег', r.body.posts?.length === 1, JSON.stringify(r.body.posts?.length));
+r = await spB('/notifications');
+check('упомянутому — событие', r.body.notifications.some((x) => x.kind === 'post_mention' && x.actor.username === userSpA), JSON.stringify(r.body.notifications.map((x) => x.kind)));
+r = await spA(`/posts/scheduled/${spOne.id}/publish`, { method: 'POST' });
+check('повторно опубликовать — 404', r.status === 404, `${r.status}`);
+
+r = await spA('/posts/scheduled', { method: 'POST', body: JSON.stringify({ body: 'По часам', sendAt: new Date(Date.now() + 1200).toISOString() }) });
+const spTimed = r.body.scheduled;
+r = await spA('/posts/scheduled', { method: 'POST', body: JSON.stringify({ body: 'Передумаю', sendAt: inHour() }) });
+const spCancel = r.body.scheduled;
+r = await spA(`/posts/scheduled/${spCancel.id}`, { method: 'DELETE' });
+check('отменить отложенную', r.status === 200, `${r.status}`);
+raw = await spA.raw('/api/account/export');
+const spDump = JSON.parse(await raw.text());
+check('в выгрузке — ждущие отложенные', spDump.scheduledPosts?.some((x) => x.body === 'По часам') && !spDump.scheduledPosts.some((x) => x.body === 'Передумаю'), JSON.stringify(spDump.scheduledPosts));
+await sleep(2500);
+r = await spA(`/posts?author=${userSpA}`);
+check('по часам — опубликована сама', r.body.posts?.some((x) => x.body === 'По часам') && !r.body.posts.some((x) => x.body === 'Передумаю'), JSON.stringify(r.body.posts?.map((x) => x.body)));
+r = await spA('/posts/scheduled');
+check('и ушла из очереди', !r.body.scheduled.some((x) => x.id === spTimed.id), JSON.stringify(r.body));
+
+console.log('\n— обложка и ссылки профиля —');
+const cvA = makeClient();
+const userCvA = `cva_${stamp}`;
+await legacySignUp(cvA, userCvA, 'Оформляющий');
+const cvProfile = (links) => cvA('/users/me', { method: 'PATCH', body: JSON.stringify({ displayName: 'Оформляющий', bio: 'Снимаю', ...(links !== undefined ? { links } : {}) }) });
+r = await cvProfile(['t.me/nina', 'https://example.com/plenka', 't.me/nina', '  ']);
+check('ссылки: схема дописана, повторы и пустые убраны', r.status === 200
+  && JSON.stringify(r.body.user.links) === JSON.stringify(['https://t.me/nina', 'https://example.com/plenka']), JSON.stringify(r.body.user?.links ?? r.body));
+r = await cvProfile(['a.ru', 'b.ru', 'c.ru', 'd.ru']);
+const cvTooMany = r.status;
+r = await cvProfile(['javascript:alert(1)']);
+const cvScheme = r.status;
+r = await cvProfile(['localhost']);
+const cvNoDot = r.status;
+r = await cvProfile('example.com');
+check('больше трёх, не http(s), без домена, не список — 400', cvTooMany === 400 && cvScheme === 400 && cvNoDot === 400 && r.status === 400, `${cvTooMany} ${cvScheme} ${cvNoDot} ${r.status}`);
+r = await cvProfile(undefined);
+check('правка без ссылок их не трогает', r.body.user.links?.length === 2, JSON.stringify(r.body.user?.links));
+r = await guest(`/users/${userCvA}`);
+check('ссылки видны в профиле', r.body.user.links?.[0] === 'https://t.me/nina' && r.body.user.coverUrl === null, JSON.stringify(r.body.user));
+
+r = await guest('/users/me/cover', { method: 'PUT', body: upload(PNG_1PX, 'cover.png', 'image/png', 'cover') });
+check('обложка — гостю 401', r.status === 401, `${r.status}`);
+r = await cvA('/users/me/cover', { method: 'PUT', body: upload(MP3_HEAD, 'song.mp3', 'audio/mpeg', 'cover') });
+check('обложка — только картинка', r.status >= 400 && r.status < 500, `${r.status}`);
+r = await cvA('/users/me/cover', { method: 'PUT', body: upload(PNG_1PX, 'cover.png', 'image/png', 'cover') });
+const cvFirst = r.body.user?.coverUrl;
+raw = await fetch(BASE.replace('/api', '') + cvFirst);
+check('обложка поставлена и отдаётся', r.status === 200 && /^\/uploads\/media\//.test(cvFirst ?? '') && raw.status === 200, `${r.status} ${cvFirst} ${raw.status}`);
+r = await cvA('/users/me/cover', { method: 'PUT', body: upload(PNG_1PX, 'cover2.png', 'image/png', 'cover') });
+raw = await fetch(BASE.replace('/api', '') + cvFirst);
+check('новая обложка стирает прежний файл', r.body.user.coverUrl !== cvFirst && raw.status === 404, `${raw.status}`);
+const cvSecond = r.body.user.coverUrl;
+r = await guest(`/users/${userCvA}`);
+check('обложка видна в профиле', r.body.user.coverUrl === cvSecond, JSON.stringify(r.body.user.coverUrl));
+raw = await cvA.raw('/api/account/export');
+const cvDump = JSON.parse(await raw.text());
+check('выгрузка: обложка и ссылки', cvDump.profile?.cover === cvSecond && cvDump.profile.links?.length === 2, JSON.stringify(cvDump.profile));
+r = await cvA('/users/me/cover', { method: 'DELETE' });
+raw = await fetch(BASE.replace('/api', '') + cvSecond);
+check('убрать обложку — файла нет', r.body.user.coverUrl === null && raw.status === 404, `${raw.status}`);
+r = await cvProfile([]);
+check('пустой список — ссылки убраны', r.body.user.links?.length === 0, JSON.stringify(r.body.user?.links));
+
+console.log('\n— просмотры записей —');
+const vwA = makeClient();
+const vwB = makeClient();
+const vwC = makeClient();
+const vwD = makeClient();
+const userVwA = `vwa_${stamp}`;
+const userVwB = `vwb_${stamp}`;
+const userVwC = `vwc_${stamp}`;
+const userVwD = `vwd_${stamp}`;
+await legacySignUp(vwA, userVwA, 'Автор');
+await legacySignUp(vwB, userVwB, 'Читатель');
+await legacySignUp(vwC, userVwC, 'Ещё читатель');
+await legacySignUp(vwD, userVwD, 'Закрытый');
+const vwPost = (await vwA('/posts', { method: 'POST', body: JSON.stringify({ body: 'Посмотрите' }) })).body.post;
+check('новая запись — ноль просмотров', vwPost.viewCount === 0, JSON.stringify(vwPost.viewCount));
+r = await guest('/posts/views', { method: 'POST', body: JSON.stringify({ ids: [vwPost.id] }) });
+check('просмотр — гостю 401', r.status === 401, `${r.status}`);
+r = await vwB('/posts/views', { method: 'POST', body: JSON.stringify({ ids: [vwPost.id, vwPost.id, 'мусор', 99999999] }) });
+check('просмотр засчитан один раз; мусор и несуществующие пропущены', r.status === 200 && r.body.counted === 1, JSON.stringify(r.body));
+r = await vwB('/posts/views', { method: 'POST', body: JSON.stringify({ ids: [vwPost.id] }) });
+check('повторный просмотр того же человека — не считается', r.body.counted === 0, JSON.stringify(r.body));
+r = await vwA('/posts/views', { method: 'POST', body: JSON.stringify({ ids: [vwPost.id] }) });
+check('свой просмотр — не считается', r.body.counted === 0, JSON.stringify(r.body));
+await vwC('/posts/views', { method: 'POST', body: JSON.stringify({ ids: [vwPost.id] }) });
+r = await guest(`/posts/${vwPost.id}`);
+check('счётчик — люди, а не прокрутки', r.body.post?.viewCount === 2, JSON.stringify(r.body.post?.viewCount));
+r = await vwB('/posts/views', { method: 'POST', body: JSON.stringify({ ids: 'все' }) });
+const vwBad = r.status;
+r = await vwB('/posts/views', { method: 'POST', body: JSON.stringify({ ids: Array.from({ length: 51 }, (_, i) => i + 1) }) });
+check('не список и больше пятидесяти — 400', vwBad === 400 && r.status === 400, `${vwBad} ${r.status}`);
+const vwHidden = (await vwD('/posts', { method: 'POST', body: JSON.stringify({ body: 'Только своим' }) })).body.post;
+await vwD('/account/private', { method: 'PUT', body: JSON.stringify({ private: true }) });
+r = await vwB('/posts/views', { method: 'POST', body: JSON.stringify({ ids: [vwHidden.id] }) });
+check('невидимую запись не посмотреть', r.body.counted === 0, JSON.stringify(r.body));
+await vwD('/account/private', { method: 'PUT', body: JSON.stringify({ private: false }) });
+await vwB(`/posts/${vwPost.id}/repost`, { method: 'PUT' });
+const vwRepost = (await vwB(`/posts?author=${userVwB}`)).body.posts.find((x) => x.shared?.kind === 'repost');
+r = await vwC('/posts/views', { method: 'POST', body: JSON.stringify({ ids: [vwRepost.id] }) });
+check('id репоста — не просмотр (смотрят оригинал)', r.body.counted === 0, JSON.stringify(r.body));
+r = await vwC(`/posts?author=${userVwB}`);
+check('у репоста в ленте — счётчик оригинала', r.body.posts.find((x) => x.shared?.kind === 'repost')?.shared.post.viewCount === 2, JSON.stringify(r.body.posts?.[0]?.shared?.post?.viewCount));
+
+console.log('\n— черновик записи —');
+const pdA = makeClient();
+const pdB = makeClient();
+const userPdA = `pda_${stamp}`;
+const userPdB = `pdb_${stamp}`;
+await legacySignUp(pdA, userPdA, 'Пишущий');
+await legacySignUp(pdB, userPdB, 'Сосед');
+const pdSave = (client, body) => client('/drafts/post', { method: 'PUT', body: JSON.stringify({ body }) });
+r = await guest('/drafts/post');
+check('черновик записи — гостю 401', r.status === 401, `${r.status}`);
+r = await pdA('/drafts/post');
+check('сначала черновика нет', r.status === 200 && r.body.draft === null, JSON.stringify(r.body));
+r = await pdSave(pdA, 'Начал писать про плёнку ');
+check('сохранить — с пробелом в конце, как набрано', r.status === 200 && r.body.draft?.body === 'Начал писать про плёнку ' && r.body.draft.updatedAt, JSON.stringify(r.body));
+r = await pdA('/drafts/post');
+const pdRead = r.body.draft?.body;
+r = await pdB('/drafts/post');
+check('черновик виден автору и только ему', pdRead === 'Начал писать про плёнку ' && r.body.draft === null, `${pdRead} ${JSON.stringify(r.body)}`);
+r = await pdSave(pdA, 'я'.repeat(501));
+check('длиннее записи — 400', r.status === 400, `${r.status}`);
+r = await pdSave(pdA, '   ');
+check('пустой — черновика больше нет', r.status === 200 && r.body.draft === null, JSON.stringify(r.body));
+await pdSave(pdA, 'Опубликую');
+const pdQuoted = (await pdB('/posts', { method: 'POST', body: JSON.stringify({ body: 'Чужая' }) })).body.post;
+await pdA('/posts', { method: 'POST', body: JSON.stringify({ body: 'Цитирую', quoteOf: pdQuoted.id }) });
+r = await pdA('/drafts/post');
+check('цитата черновик не трогает', r.body.draft?.body === 'Опубликую', JSON.stringify(r.body));
+raw = await pdA.raw('/api/account/export');
+check('черновик — в выгрузке', JSON.parse(await raw.text()).postDraft?.body === 'Опубликую', 'postDraft');
+await pdA('/posts', { method: 'POST', body: JSON.stringify({ body: 'Опубликую' }) });
+r = await pdA('/drafts/post');
+check('запись из композера — черновика нет', r.body.draft === null, JSON.stringify(r.body));
+await pdSave(pdA, 'Отложу');
+await pdA('/posts/scheduled', { method: 'POST', body: JSON.stringify({ body: 'Отложу', sendAt: new Date(Date.now() + 3_600_000).toISOString() }) });
+r = await pdA('/drafts/post');
+check('отложили — черновика тоже нет', r.body.draft === null, JSON.stringify(r.body));
+r = await pdA('/drafts/dm/post');
+check('черновики чатов живут по-старому', r.status === 404, `${r.status}`);
+
+console.log('\n— ветки записей —');
+const wkA = makeClient();
+const wkB = makeClient();
+const userWkA = `wka_${stamp}`;
+const userWkB = `wkb_${stamp}`;
+await legacySignUp(wkA, userWkA, 'Рассказчик');
+await legacySignUp(wkB, userWkB, 'Слушатель');
+const wkPost = (client, body, extra = {}) => client('/posts', { method: 'POST', body: JSON.stringify({ body, ...extra }) });
+const wk1 = (await wkPost(wkA, 'Ветка, часть первая')).body.post;
+check('одиночная запись — без ветки', wk1.thread === null, JSON.stringify(wk1.thread));
+await wkA('/drafts/post', { method: 'PUT', body: JSON.stringify({ body: 'Черновик рядом' }) });
+r = await wkPost(wkA, 'Часть вторая', { continues: wk1.id });
+const wk2 = r.body.post;
+check('продолжить свою — вторая из двух', r.status === 201 && wk2.thread?.position === 2 && wk2.thread.length === 2 && wk2.thread.rootId === wk1.id && wk2.thread.prevId === wk1.id, JSON.stringify(r.body.post?.thread ?? r.body));
+r = await wkA('/drafts/post');
+check('продолжение ветки черновик не трогает', r.body.draft?.body === 'Черновик рядом', JSON.stringify(r.body));
+const wk3 = (await wkPost(wkA, 'Часть третья', { continues: wk2.id })).body.post;
+r = await guest(`/posts/${wk1.id}`);
+check('у первой — «1 из 3» и следующая', r.body.post?.thread?.position === 1 && r.body.post.thread.length === 3 && r.body.post.thread.nextId === wk2.id, JSON.stringify(r.body.post?.thread));
+r = await wkPost(wkA, 'Развилка', { continues: wk1.id });
+check('продолжить уже продолженную — 409', r.status === 409, `${r.status}`);
+r = await wkPost(wkB, 'Чужая ветка', { continues: wk3.id });
+const wkForeign = r.status;
+r = await wkPost(wkA, 'В пустоту', { continues: 99999999 });
+check('чужую — 403, несуществующую — 404', wkForeign === 403 && r.status === 404, `${wkForeign} ${r.status}`);
+const wkOther = (await wkPost(wkB, 'Чужая запись')).body.post;
+await wkA(`/posts/${wkOther.id}/repost`, { method: 'PUT' });
+const wkRepost = (await wkA(`/posts?author=${userWkA}`)).body.posts.find((x) => x.shared?.kind === 'repost');
+r = await wkPost(wkA, 'После репоста', { continues: wkRepost.id });
+check('репост не продолжить — 400', r.status === 400, `${r.status}`);
+r = await guest(`/posts/${wk2.id}/thread`);
+check('вся ветка по любой её записи — по порядку', r.status === 200 && r.body.posts.map((x) => x.id).join() === [wk1.id, wk2.id, wk3.id].join(), JSON.stringify(r.body.posts?.map((x) => x.id)));
+r = await guest('/posts/99999999/thread');
+check('ветка несуществующей — 404', r.status === 404, `${r.status}`);
+r = await wkA(`/posts/${wk2.id}`, { method: 'DELETE' });
+r = await guest(`/posts/${wk3.id}`);
+check('удалили середину — ветка сшита: третья стала второй', r.body.post?.thread?.position === 2 && r.body.post.thread.length === 2 && r.body.post.thread.prevId === wk1.id, JSON.stringify(r.body.post?.thread));
+raw = await wkA.raw('/api/account/export');
+check('выгрузка: что продолжает запись', JSON.parse(await raw.text()).posts?.some((x) => x.id === wk3.id && x.continues === wk1.id), 'continues');
+await wkA(`/posts/${wk3.id}`, { method: 'DELETE' });
+r = await guest(`/posts/${wk1.id}`);
+check('осталась одна — снова не ветка', r.body.post?.thread === null, JSON.stringify(r.body.post?.thread));
+
+console.log('\n— подписка на теги —');
+const tfA = makeClient();
+const tfB = makeClient();
+const userTfA = `tfa_${stamp}`;
+const userTfB = `tfb_${stamp}`;
+await legacySignUp(tfA, userTfA, 'Следящий');
+await legacySignUp(tfB, userTfB, 'Незнакомец');
+const tfTag = `плёнка${stamp}`;
+const tfKey = tfTag.replace(/ё/g, 'е');
+const tfPost = (await tfB('/posts', { method: 'POST', body: JSON.stringify({ body: `Проявил #${tfTag}` }) })).body.post;
+await tfB('/posts', { method: 'POST', body: JSON.stringify({ body: 'Без тега' }) });
+r = await tfA('/posts?feed=following');
+check('до подписки чужой записи в «Подписках» нет', !r.body.posts.some((x) => x.id === tfPost.id), JSON.stringify(r.body.posts?.map((x) => x.id)));
+r = await guest(`/tags/${encodeURIComponent(tfKey)}/follow`, { method: 'PUT' });
+check('следить за тегом — гостю 401', r.status === 401, `${r.status}`);
+r = await tfA(`/tags/${encodeURIComponent('#' + tfTag.toUpperCase())}/follow`, { method: 'PUT' });
+check('следить за тегом — с решёткой и заглавными', r.status === 200 && r.body.followedByMe === true, JSON.stringify(r.body));
+r = await tfA(`/tags/${encodeURIComponent(tfKey)}/follow`, { method: 'PUT' });
+check('повторно — не ошибка', r.status === 200, `${r.status}`);
+r = await tfA(`/tags/${encodeURIComponent(tfKey)}`);
+const tfFollowed = r.body.followedByMe;
+r = await guest(`/tags/${encodeURIComponent(tfKey)}`);
+check('шапка тега знает, следит ли смотрящий', tfFollowed === true && r.body.followedByMe === false, `${tfFollowed} ${r.body.followedByMe}`);
+r = await tfA('/tags/followed');
+check('список отслеживаемых — с подписью автора', r.status === 200 && r.body.tags.some((x) => x.tag === tfKey && x.label === tfTag), JSON.stringify(r.body.tags));
+r = await tfA('/posts?feed=following');
+check('запись с отслеживаемым тегом — в «Подписках», без тега — нет', r.body.posts.some((x) => x.id === tfPost.id)
+  && !r.body.posts.some((x) => x.body === 'Без тега' && x.author.username === userTfB), JSON.stringify(r.body.posts?.map((x) => x.body)));
+r = await tfA('/tags/1/follow', { method: 'PUT' });
+check('следить за мусором — 400', r.status === 400, `${r.status}`);
+raw = await tfA.raw('/api/account/export');
+check('выгрузка: отслеживаемые теги', JSON.parse(await raw.text()).followedTags?.includes(tfKey), 'followedTags');
+await tfA(`/users/${userTfB}/block`, { method: 'PUT' });
+r = await tfA('/posts?feed=following');
+check('заблокированного не приносит и тег', !r.body.posts.some((x) => x.id === tfPost.id), JSON.stringify(r.body.posts?.map((x) => x.id)));
+await tfA(`/users/${userTfB}/block`, { method: 'DELETE' });
+r = await tfA(`/tags/${encodeURIComponent(tfKey)}/follow`, { method: 'DELETE' });
+const tfUnfollow = r.body.followedByMe;
+r = await tfA('/posts?feed=following');
+check('перестал следить — записи тега ушли из «Подписок»', tfUnfollow === false && !r.body.posts.some((x) => x.id === tfPost.id), `${tfUnfollow}`);
+
+console.log('\n— статистика записи —');
+const stA = makeClient();
+const stB = makeClient();
+const stC = makeClient();
+const userStA = `sta_${stamp}`;
+const userStB = `stb_${stamp}`;
+const userStC = `stc_${stamp}`;
+await legacySignUp(stA, userStA, 'Автор статистики');
+await legacySignUp(stB, userStB, 'Подписчик');
+await legacySignUp(stC, userStC, 'Прохожий');
+const stPost = (await stA('/posts', { method: 'POST', body: JSON.stringify({ body: 'Сколько вас?' }) })).body.post;
+await stB(`/users/${userStA}/follow`, { method: 'PUT' });
+await stB('/posts/views', { method: 'POST', body: JSON.stringify({ ids: [stPost.id] }) });
+await stC('/posts/views', { method: 'POST', body: JSON.stringify({ ids: [stPost.id] }) });
+await stB(`/posts/${stPost.id}/like`, { method: 'PUT' });
+await stC(`/posts/${stPost.id}/comments`, { method: 'POST', body: JSON.stringify({ body: 'Я тут' }) });
+await stB(`/posts/${stPost.id}/repost`, { method: 'PUT' });
+await stC('/posts', { method: 'POST', body: JSON.stringify({ body: 'Цитирую', quoteOf: stPost.id }) });
+await stB(`/posts/${stPost.id}/bookmark`, { method: 'PUT' });
+r = await stA(`/posts/${stPost.id}/stats`);
+const st = r.body.stats;
+check('статистика автору: просмотры, из них подписчики', r.status === 200 && st.views === 2 && st.fromFollowers === 1, JSON.stringify(r.body));
+check('отметки, ответы, репосты, цитаты, закладки', st?.likes === 1 && st.comments === 1 && st.reposts === 1 && st.quotes === 1 && st.bookmarks === 1, JSON.stringify(st));
+check('вовлечённость — доля, не больше единицы', st?.engagement === 1, JSON.stringify(st?.engagement));
+const stToday = new Date().toISOString().slice(0, 10);
+check('по дням — с дня публикации, сегодня два просмотра', st?.byDay?.length === 1 && st.byDay[0].day === stToday && st.byDay[0].views === 2, JSON.stringify(st?.byDay));
+r = await stB(`/posts/${stPost.id}/stats`);
+const stForeign = r.status;
+r = await guest(`/posts/${stPost.id}/stats`);
+check('чужому — 403, гостю — 401', stForeign === 403 && r.status === 401, `${stForeign} ${r.status}`);
+r = await stA('/posts/99999999/stats');
+check('несуществующей — 404', r.status === 404, `${r.status}`);
+const stOther = (await stC('/posts', { method: 'POST', body: JSON.stringify({ body: 'Чужая' }) })).body.post;
+await stA(`/posts/${stOther.id}/repost`, { method: 'PUT' });
+const stRepost = (await stA(`/posts?author=${userStA}`)).body.posts.find((x) => x.shared?.kind === 'repost');
+r = await stA(`/posts/${stRepost.id}/stats`);
+check('у своего репоста статистики нет — 400', r.status === 400, `${r.status}`);
+const stQuiet = (await stA('/posts', { method: 'POST', body: JSON.stringify({ body: 'Никто не видел' }) })).body.post;
+r = await stA(`/posts/${stQuiet.id}/stats`);
+check('без просмотров — вовлечённость не считается', r.body.stats?.views === 0 && r.body.stats.engagement === null, JSON.stringify(r.body.stats));
 
 console.log(`\n${pass} ok, ${fail} fail\n`);
 process.exit(fail ? 1 : 0);

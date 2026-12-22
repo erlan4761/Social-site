@@ -1,17 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useOutletContext, useParams } from 'react-router-dom';
-import { api, ApiError, type AttachmentInput, type Message, type Person, type PinnedPreview } from '../api';
+import { api, ApiError, type AttachmentInput, type Message, type Person, type PinnedPreview, type SendOptions } from '../api';
 import {
-  Composer, ConversationSearch, MessageList, PaneHead, PinnedBar, PresenceAvatar, TypingDots, revealOlder, editable, mergeLatest, previewText,
+  Composer, ConversationSearch, MessageList, SelectionBar, messagesCount, plainText, useSelection, PaneHead, PinnedBar, PresenceAvatar, TypingDots, revealOlder, editable, mergeLatest, previewText,
   type BubbleItem, type ComposerMode, type MessageAction,
 } from '../components/Chat';
-import { ForwardDialog } from '../components/ForwardDialog';
+import { ForwardDialog, forwardingOf, type Forwarding } from '../components/ForwardDialog';
+import { ThemePicker } from '../components/chat/ThemePicker';
+import { useChatTheme } from '../chatThemes';
 import { ScheduledBar } from '../components/Scheduled';
 import { Icon } from '../components/Icon';
 import { SavedAvatar } from '../components/Monogram';
 import { useSession } from '../session';
+import { useCalls } from '../calls';
+import { AutoDeleteNote, AutoDeleteSelect } from '../components/chat/AutoDelete';
 import { pollEvery, useLive, useLiveConnected } from '../live';
-import { isOnline, lastSeenLabel } from '../time';
+import { isOnline, lastSeenLabel, plural } from '../time';
 import { SAVED_TITLE } from '../components/messenger/rows';
 import type { MessengerContext } from './Messenger';
 
@@ -29,6 +33,7 @@ export function Thread() {
 function ThreadView({ username }: { username: string }) {
   const { user, setUnreadTotal, refreshBadges } = useSession();
   const { refreshList } = useOutletContext<MessengerContext>();
+  const calls = useCalls();
 
   const [other, setOther] = useState<Person | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
@@ -40,8 +45,13 @@ function ThreadView({ username }: { username: string }) {
   const [blocked, setBlocked] = useState(false);
   const [typing, setTyping] = useState(false);
   const [mode, setMode] = useState<ComposerMode>(null);
-  const [forwarding, setForwarding] = useState<Message | null>(null);
-  const [pinned, setPinned] = useState<PinnedPreview | null>(null);
+  const [forwarding, setForwarding] = useState<Forwarding | null>(null);
+  const [themeOpen, setThemeOpen] = useState(false);
+  const [theme, setTheme] = useChatTheme('dm', username);
+  const selection = useSelection(messages.map((m) => m.id));
+  const [pins, setPins] = useState<PinnedPreview[]>([]);
+  const [autoDelete, setAutoDelete] = useState(0);
+  const [timerOpen, setTimerOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [jump, setJump] = useState<{ id: number; seq: number } | null>(null);
 
@@ -76,7 +86,8 @@ function ThreadView({ username }: { username: string }) {
         setCursor(res.nextCursor);
         setBlocked(Boolean(res.blocked));
         setTyping(res.typing);
-        setPinned(res.pinned);
+        setPins(res.pins);
+        setAutoDelete(res.autoDelete ?? 0);
         // Всегда, а не только при непрочитанных: вместе с перепиской гаснет и
         // событие о ней в «Событиях».
         markRead();
@@ -115,7 +126,7 @@ function ThreadView({ username }: { username: string }) {
           setTyping(res.typing);
           window.clearTimeout(typingTimer.current);
           if (res.typing) typingTimer.current = window.setTimeout(() => pullRef.current(), 6_500);
-          setPinned(res.pinned);
+          setPins(res.pins);
           if (edits.current !== startedAt) return;
           setMessages((prev) => {
             const newest = prev.at(-1)?.id ?? 0;
@@ -148,13 +159,10 @@ function ThreadView({ username }: { username: string }) {
     }
   }
 
+  /** Закрепить или открепить — ответ сервера приносит весь список закреплённых. */
   async function togglePin(id: number) {
-    if (pinned?.id === id) {
-      await api.unpinMessage(username);
-      setPinned(null);
-    } else {
-      setPinned((await api.pinMessage(username, id)).pinned);
-    }
+    const res = pins.some((x) => x.id === id) ? await api.unpinMessage(username, id) : await api.pinMessage(username, id);
+    setPins(res.pins);
   }
 
   async function loadOlder() {
@@ -177,14 +185,14 @@ function ThreadView({ username }: { username: string }) {
     setMessages((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
   }
 
-  async function send(text: string) {
+  async function send(text: string, opts?: SendOptions) {
     setError(null);
     try {
       if (mode?.kind === 'edit') {
         const res = await api.editMessage(username, mode.id, text);
         put(res.message);
       } else {
-        const res = await api.sendMessage(username, text, mode?.kind === 'reply' ? mode.id : null);
+        const res = await api.sendMessage(username, text, mode?.kind === 'reply' ? mode.id : null, opts);
         edits.current += 1;
         setMessages((prev) => (prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message]));
         refreshList();
@@ -232,10 +240,10 @@ function ThreadView({ username }: { username: string }) {
           setMode({ kind: 'edit', id: msg.id, body: msg.body });
           break;
         case 'copy':
-          await navigator.clipboard.writeText(msg.body);
+          await navigator.clipboard.writeText(plainText(msg.body, 'show'));
           break;
         case 'forward':
-          setForwarding(msg);
+          setForwarding(forwardingOf('dm', item, previewText(msg.body, msg.attachment, msg.sticker)));
           break;
         case 'pin':
           await togglePin(msg.id);
@@ -243,18 +251,42 @@ function ThreadView({ username }: { username: string }) {
         case 'react':
           put((await api.reactMessage(username, msg.id, action.emoji)).message);
           break;
-        case 'delete':
-          if (!window.confirm(saved ? 'Удалить сообщение?' : 'Удалить сообщение? Оно исчезнет и у собеседника.')) return;
-          await api.deleteMessage(username, msg.id);
+        case 'delete': {
+          const ids = action.ids ?? [msg.id];
+          const what = ids.length > 1 ? `альбом — ${ids.length} ${plural(ids.length, 'снимок', 'снимка', 'снимков')}` : 'сообщение';
+          if (!window.confirm(saved ? `Удалить ${what}?` : `Удалить ${what}? Исчезнет и у собеседника.`)) return;
+          for (const id of ids) await api.deleteMessage(username, id);
           edits.current += 1;
-          setMessages((prev) => prev.filter((m) => m.id !== msg.id));
-          if (mode?.id === msg.id) setMode(null);
+          setMessages((prev) => prev.filter((m) => !ids.includes(m.id)));
+          if (mode && ids.includes(mode.id)) setMode(null);
           refreshList();
           break;
+        }
       }
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Не получилось');
     }
+  }
+
+  /** Удалить выбранные — по одному запросу на сообщение; не удалилось — остаётся. */
+  async function deleteMany(ids: number[]) {
+    const what = messagesCount(ids.length);
+    if (!window.confirm(saved ? `Удалить ${what}?` : `Удалить ${what}? Исчезнет и у собеседника.`)) return false;
+    setError(null);
+    const done: number[] = [];
+    try {
+      for (const id of ids) {
+        await api.deleteMessage(username, id);
+        done.push(id);
+      }
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Не удалось удалить');
+    }
+    edits.current += 1;
+    setMessages((prev) => prev.filter((m) => !done.includes(m.id)));
+    if (mode && done.includes(mode.id)) setMode(null);
+    refreshList();
+    return done.length === ids.length;
   }
 
   /** Стрелка вверх в пустом поле — правка последнего своего, которое ещё можно править. */
@@ -287,7 +319,10 @@ function ThreadView({ username }: { username: string }) {
       reactions: m.reactions,
       attachment: m.attachment,
       sticker: m.sticker,
-      canEdit: mine && !m.forwardedFrom && !m.sticker && editable(m.createdAt),
+      albumId: m.albumId,
+      expiresAt: m.expiresAt ?? null,
+      canEdit: mine && !m.forwardedFrom && !m.sticker && !m.call && editable(m.createdAt),
+      call: m.call ?? null,
       canDelete: mine,
     };
   });
@@ -295,7 +330,7 @@ function ThreadView({ username }: { username: string }) {
   const online = !saved && !blocked && isOnline(other?.lastSeenAt);
 
   return (
-    <div className="pane">
+    <div className="pane" data-chat-theme={theme ?? undefined}>
       {other && saved ? (
         <PaneHead
           avatar={<SavedAvatar size="sm" />}
@@ -335,20 +370,76 @@ function ThreadView({ username }: { username: string }) {
           }
           live={online || typing}
           actions={
-            <button
-              className={searchOpen ? 'icon-btn on' : 'icon-btn'}
-              type="button"
-              aria-expanded={searchOpen}
-              aria-label="Поиск по переписке"
-              title="Поиск по переписке"
-              onClick={() => setSearchOpen((v) => !v)}
-            >
-              <Icon name="search" />
-            </button>
+            <>
+              {/* Звонок — как в Телеграме: голосом или с видео. При блокировке — нет. */}
+              {!blocked && (
+                <>
+                  <button
+                    className="icon-btn"
+                    type="button"
+                    aria-label="Позвонить"
+                    title="Позвонить"
+                    disabled={calls.busy}
+                    onClick={() => calls.startCall(other, false)}
+                  >
+                    <Icon name="phone" />
+                  </button>
+                  <button
+                    className="icon-btn"
+                    type="button"
+                    aria-label="Видеозвонок"
+                    title="Видеозвонок"
+                    disabled={calls.busy}
+                    onClick={() => calls.startCall(other, true)}
+                  >
+                    <Icon name="video" />
+                  </button>
+                </>
+              )}
+              <button
+                className={themeOpen ? 'icon-btn on' : 'icon-btn'}
+                type="button"
+                aria-expanded={themeOpen}
+                aria-label="Оформление"
+                title="Оформление"
+                onClick={() => setThemeOpen((v) => !v)}
+              >
+                <Icon name="palette" />
+              </button>
+              {!blocked && (
+                <button
+                  className={timerOpen || autoDelete ? 'icon-btn on' : 'icon-btn'}
+                  type="button"
+                  aria-expanded={timerOpen}
+                  aria-label="Автоудаление"
+                  title="Автоудаление"
+                  onClick={() => setTimerOpen((v) => !v)}
+                >
+                  <Icon name="clock" />
+                </button>
+              )}
+              <button
+                className={searchOpen ? 'icon-btn on' : 'icon-btn'}
+                type="button"
+                aria-expanded={searchOpen}
+                aria-label="Поиск по переписке"
+                title="Поиск по переписке"
+                onClick={() => setSearchOpen((v) => !v)}
+              >
+                <Icon name="search" />
+              </button>
+            </>
           }
         />
       ) : (
         <header className="pane-head" />
+      )}
+
+      {themeOpen && (
+        <div className="pane-panel">
+          <ThemePicker value={theme} onChange={(next) => void setTheme(next)} />
+          <p className="settings-note">Тема видна только вам — на всех ваших устройствах.</p>
+        </div>
       )}
 
       {searchOpen && (
@@ -362,11 +453,11 @@ function ThreadView({ username }: { username: string }) {
         />
       )}
 
-      {pinned && (
+      {pins.length > 0 && (
         <PinnedBar
-          pinned={pinned}
-          onOpen={() => void reveal(pinned.id)}
-          onUnpin={blocked ? undefined : () => void api.unpinMessage(username).then(() => setPinned(null)).catch(() => undefined)}
+          pins={pins}
+          onOpen={(id) => void reveal(id)}
+          onUnpin={blocked ? undefined : (id) => void api.unpinMessage(username, id).then((r) => setPins(r.pins)).catch(() => undefined)}
         />
       )}
 
@@ -377,8 +468,9 @@ function ThreadView({ username }: { username: string }) {
         loadingMore={loadingMore}
         onLoadOlder={() => void loadOlder()}
         onAction={(action, item) => void act(action, item)}
+        selection={selection}
         actions={{ pin: !blocked }}
-        pinnedId={pinned?.id ?? null}
+        pinnedIds={pins.map((x) => x.id)}
         jump={jump}
         readOnly={blocked}
         empty={
@@ -401,15 +493,41 @@ function ThreadView({ username }: { username: string }) {
 
       {/* Текст одинаков в обе стороны: по нему нельзя понять, кто кого
           заблокировал — ровно как и в ответе сервера. */}
-      {blocked ? (
+      {selection.active ? (
+        <SelectionBar
+          selection={selection}
+          items={items}
+          from="dm"
+          who={(m) => (m.mine ? (user?.displayName ?? '') : (other?.displayName ?? ''))}
+          onForward={setForwarding}
+          onDelete={deleteMany}
+        />
+      ) : blocked ? (
         <div className="pane-blocked">
           <strong>Переписка недоступна.</strong> Пока действует блокировка, написать сюда нельзя. История
           остаётся на месте.
         </div>
       ) : (
         <>
+          {timerOpen && (
+            <div className="pane-panel">
+              <AutoDeleteSelect
+                value={autoDelete}
+                onChange={(s) => {
+                  setAutoDelete(s);
+                  void api.setDmAutoDelete(username, s).catch((err) => setError(err instanceof ApiError ? err.message : 'Не получилось'));
+                }}
+              />
+              <p className="settings-note">Таймер общий: собеседник видит его и может сменить. Отправленное раньше не трогается.</p>
+            </div>
+          )}
+          <AutoDeleteNote seconds={autoDelete} />
           <ScheduledBar kind="dm" target={username} version={scheduledVersion} onSent={refreshList} />
           <Composer
+            key={`dm:${username}`}
+            draft={{ kind: 'dm', target: username }}
+            albums
+            silent={!saved}
             placeholder={saved ? 'Заметка для себя' : 'Сообщение'}
             onSchedule={async (text, at) => {
               await api.schedule('dm', username, text, at.toISOString());
@@ -441,8 +559,8 @@ function ThreadView({ username }: { username: string }) {
 
       {forwarding && (
         <ForwardDialog
-          source={{ from: 'dm', id: forwarding.id }}
-          preview={previewText(forwarding.body, forwarding.attachment, forwarding.sticker)}
+          groups={forwarding.groups}
+          preview={forwarding.preview}
           onClose={() => setForwarding(null)}
         />
       )}

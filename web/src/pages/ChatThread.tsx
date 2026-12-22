@@ -1,16 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Link, useNavigate, useOutletContext, useParams, useSearchParams } from 'react-router-dom';
-import { api, ApiError, type AttachmentInput, type Chat, type ChatMessage, type PinnedPreview } from '../api';
+import { api, ApiError, SLOW_MODE_OPTIONS, type AttachmentInput, type Chat, type ChatMessage, type PinnedPreview, type SendOptions } from '../api';
 import {
-  Composer, ConversationSearch, MessageList, PaneHead, PinnedBar, PresenceAvatar, TypingDots, revealOlder, editable, mergeLatest, previewText, typingLabel,
+  Composer, ConversationSearch, MessageList, PaneNotice, useNotice, plainText, SelectionBar, messagesCount, useSelection, PaneHead, PinnedBar, PresenceAvatar, TypingDots, revealOlder, editable, mergeLatest, previewText, typingLabel,
   type BubbleItem, type ComposerMode, type MessageAction,
 } from '../components/Chat';
-import { ForwardDialog } from '../components/ForwardDialog';
+import { ForwardDialog, forwardingOf, type Forwarding } from '../components/ForwardDialog';
+import { ThemePicker } from '../components/chat/ThemePicker';
+import { useChatTheme } from '../chatThemes';
 import { ScheduledBar } from '../components/Scheduled';
 import { PollDialog } from '../components/PollDialog';
 import { Icon } from '../components/Icon';
 import { MemberSearch } from '../components/MemberSearch';
+import { ReadersDialog } from '../components/chat/ReadersDialog';
+import { ReactionsDialog } from '../components/chat/ReactionsDialog';
+import { AutoDeleteNote, AutoDeleteSelect } from '../components/chat/AutoDelete';
+import { ShareLink, siteUrl } from '../components/ShareLink';
 import { Monogram } from '../components/Monogram';
 import { useSession } from '../session';
 import { pollEvery, useLive, useLiveConnected } from '../live';
@@ -38,6 +44,11 @@ function ChatView({ idParam }: { idParam: string }) {
   const { refreshList } = useOutletContext<MessengerContext>();
 
   const [chat, setChat] = useState<Chat | null>(null);
+  /** Своё сообщение, для которого открыто «Кто прочитал». */
+  const [readersOf, setReadersOf] = useState<number | null>(null);
+  /** Непрочитанные упоминания меня — кнопка «@» ведёт к ним по очереди, от старого. */
+  const [mentionQueue, setMentionQueue] = useState<number[]>([]);
+  const [reactorsOf, setReactorsOf] = useState<{ id: number; emoji: string | null } | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [readUpTo, setReadUpTo] = useState(0);
   const [cursor, setCursor] = useState<number | null>(null);
@@ -57,9 +68,13 @@ function ChatView({ idParam }: { idParam: string }) {
 
   const [typing, setTyping] = useState<string[]>([]);
   const [mode, setMode] = useState<ComposerMode>(null);
-  const [forwarding, setForwarding] = useState<ChatMessage | null>(null);
+  const [forwarding, setForwarding] = useState<Forwarding | null>(null);
+  const [themeOpen, setThemeOpen] = useState(false);
+  const [theme, setTheme] = useChatTheme('chat', chatId);
+  const [notice, notify] = useNotice();
+  const selection = useSelection(messages.map((m) => m.id));
   const [pollOpen, setPollOpen] = useState(false);
-  const [pinned, setPinned] = useState<PinnedPreview | null>(null);
+  const [pins, setPins] = useState<PinnedPreview[]>([]);
   const [searchOpen, setSearchOpen] = useState(false);
   const [jump, setJump] = useState<{ id: number; seq: number } | null>(null);
   /** Номер последнего своего изменения — см. Thread.tsx. */
@@ -90,10 +105,11 @@ function ChatView({ idParam }: { idParam: string }) {
         if (cancelled) return;
         setChat(res.chat);
         setMessages(res.messages);
+        setMentionQueue(res.unreadMentions ?? []);
         setReadUpTo(res.readUpTo);
         setCursor(res.nextCursor);
         setTyping(res.typing.map((t) => t.displayName));
-        setPinned(res.pinned);
+        setPins(res.pins);
         markRead();
       })
       .catch((err) => {
@@ -131,7 +147,7 @@ function ChatView({ idParam }: { idParam: string }) {
           setTyping(res.typing.map((t) => t.displayName));
           window.clearTimeout(typingTimer.current);
           if (res.typing.length > 0) typingTimer.current = window.setTimeout(() => pullRef.current(), 6_500);
-          setPinned(res.pinned);
+          setPins(res.pins);
           if (edits.current !== startedAt) return;
           setMessages((prev) => {
             const newest = prev.at(-1)?.id ?? 0;
@@ -161,6 +177,7 @@ function ChatView({ idParam }: { idParam: string }) {
       setMessages(res.list);
       setCursor(res.cursor);
       if (res.found) setJump({ id, seq: Date.now() });
+      else setError('Сообщение не найдено — возможно, его удалили');
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Не удалось найти сообщение');
     }
@@ -174,13 +191,10 @@ function ChatView({ idParam }: { idParam: string }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loading, wanted]);
 
+  /** Закрепить или открепить — ответ сервера приносит весь список закреплённых. */
   async function togglePin(id: number) {
-    if (pinned?.id === id) {
-      await api.unpinChatMessage(chatId);
-      setPinned(null);
-    } else {
-      setPinned((await api.pinChatMessage(chatId, id)).pinned);
-    }
+    const res = pins.some((x) => x.id === id) ? await api.unpinChatMessage(chatId, id) : await api.pinChatMessage(chatId, id);
+    setPins(res.pins);
   }
 
   async function loadOlder() {
@@ -202,15 +216,23 @@ function ChatView({ idParam }: { idParam: string }) {
     setMessages((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
   }
 
-  async function send(text: string) {
+  /** Своё ушло — в медленном режиме следующее можно не раньше, чем через N секунд. */
+  function afterPost() {
+    setChat((c) =>
+      c && c.slowMode > 0 && c.myRole === 'member' ? { ...c, nextPostAt: new Date(Date.now() + c.slowMode * 1000).toISOString() } : c,
+    );
+  }
+
+  async function send(text: string, opts?: SendOptions) {
     setError(null);
     try {
       if (mode?.kind === 'edit') {
         put((await api.editChatMessage(chatId, mode.id, text)).message);
       } else {
-        const res = await api.sendChatMessage(chatId, text, mode?.kind === 'reply' ? mode.id : null);
+        const res = await api.sendChatMessage(chatId, text, mode?.kind === 'reply' ? mode.id : null, opts);
         edits.current += 1;
         setMessages((prev) => (prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message]));
+        afterPost();
         refreshList();
       }
       setMode(null);
@@ -227,6 +249,7 @@ function ChatView({ idParam }: { idParam: string }) {
       const res = await api.sendChatAttachment(chatId, { ...input, replyTo: mode?.kind === 'reply' ? mode.id : null });
       edits.current += 1;
       setMessages((prev) => (prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message]));
+      afterPost();
       setMode(null);
       refreshList();
       return true;
@@ -234,6 +257,26 @@ function ChatView({ idParam }: { idParam: string }) {
       setError(err instanceof ApiError ? err.message : 'Не удалось отправить файл');
       return false;
     }
+  }
+
+  /** Удалить выбранные — по одному запросу на сообщение; не удалилось — остаётся. */
+  async function deleteMany(ids: number[]) {
+    if (!window.confirm(`Удалить ${messagesCount(ids.length)}? Исчезнет у всех участников.`)) return false;
+    setError(null);
+    const done: number[] = [];
+    try {
+      for (const id of ids) {
+        await api.deleteChatMessage(chatId, id);
+        done.push(id);
+      }
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Не удалось удалить');
+    }
+    edits.current += 1;
+    setMessages((prev) => prev.filter((m) => !done.includes(m.id)));
+    if (mode && done.includes(mode.id)) setMode(null);
+    refreshList();
+    return done.length === ids.length;
   }
 
   async function act(action: MessageAction, item: BubbleItem) {
@@ -250,13 +293,23 @@ function ChatView({ idParam }: { idParam: string }) {
           setMode({ kind: 'edit', id: msg.id, body: msg.body });
           break;
         case 'copy':
-          await navigator.clipboard.writeText(msg.body);
+          await navigator.clipboard.writeText(plainText(msg.body, 'show'));
+          break;
+        case 'link':
+          await navigator.clipboard.writeText(siteUrl(`messages/c/${chatId}?m=${msg.id}`));
+          notify('Ссылка скопирована — открыть её смогут участники чата');
           break;
         case 'forward':
-          setForwarding(msg);
+          setForwarding(forwardingOf('chat', item, previewText(msg.body, msg.attachment, msg.sticker)));
           break;
         case 'pin':
           await togglePin(msg.id);
+          break;
+        case 'readers':
+          setReadersOf(msg.id);
+          break;
+        case 'reactors':
+          setReactorsOf({ id: msg.id, emoji: action.emoji ?? null });
           break;
         case 'react':
           put((await api.reactChatMessage(chatId, msg.id, action.emoji)).message);
@@ -268,12 +321,14 @@ function ChatView({ idParam }: { idParam: string }) {
           if (msg.poll) put({ ...msg, poll: (await api.closePoll(msg.poll.id)).poll });
           break;
         case 'delete': {
+          const ids = action.ids ?? [msg.id];
+          const what = ids.length > 1 ? `альбом — ${ids.length} ${plural(ids.length, 'снимок', 'снимка', 'снимков')}` : 'сообщение';
           const others = msg.author.id !== user?.id;
-          if (!window.confirm(others ? `Удалить сообщение ${msg.author.displayName}? Оно исчезнет у всех участников.` : 'Удалить сообщение? Оно исчезнет у всех участников.')) return;
-          await api.deleteChatMessage(chatId, msg.id);
+          if (!window.confirm(others ? `Удалить ${what} от ${msg.author.displayName}? Исчезнет у всех участников.` : `Удалить ${what}? Исчезнет у всех участников.`)) return;
+          for (const id of ids) await api.deleteChatMessage(chatId, id);
           edits.current += 1;
-          setMessages((prev) => prev.filter((m) => m.id !== msg.id));
-          if (mode?.id === msg.id) setMode(null);
+          setMessages((prev) => prev.filter((m) => !ids.includes(m.id)));
+          if (mode && ids.includes(mode.id)) setMode(null);
           refreshList();
           break;
         }
@@ -350,6 +405,18 @@ function ChatView({ idParam }: { idParam: string }) {
     }
   }
 
+  async function toggleAdmin(username: string, admin: boolean) {
+    setPanelBusy(true);
+    setPanelError(null);
+    try {
+      setChat((await api.setChatAdmin(chatId, username, admin)).chat);
+    } catch (err) {
+      setPanelError(err instanceof ApiError ? err.message : 'Не получилось');
+    } finally {
+      setPanelBusy(false);
+    }
+  }
+
   async function rename(e: FormEvent) {
     e.preventDefault();
     const name = draftTitle.trim();
@@ -383,6 +450,13 @@ function ChatView({ idParam }: { idParam: string }) {
     );
   }
 
+  // Роли: владелец — всё; администратор — порядок среди обычных участников.
+  const amAdmin = chat?.myRole === 'owner' || chat?.myRole === 'admin';
+  const roleOfId = (id: number) => chat?.members.find((x) => x.id === id)?.role;
+  const outranks = (id: number) =>
+    chat?.myRole === 'owner' ? id !== user?.id : chat?.myRole === 'admin' && roleOfId(id) === 'member';
+  const muted = Boolean(chat?.adminsOnly && chat.myRole === 'member');
+
   const items: BubbleItem[] = messages.map((m) => {
     const mine = m.author.id === user?.id;
     return {
@@ -399,10 +473,12 @@ function ChatView({ idParam }: { idParam: string }) {
       attachment: m.attachment,
       poll: m.poll,
       sticker: m.sticker,
+      albumId: m.albumId,
+      expiresAt: m.expiresAt ?? null,
       // Опрос и стикер не правятся.
       canEdit: mine && !m.forwardedFrom && !m.poll && !m.sticker && editable(m.createdAt),
-      // Владелец чата удаляет любое сообщение — как админ группы.
-      canDelete: mine || Boolean(chat?.iAmOwner),
+      // Владелец удаляет любое сообщение, администратор — сообщения участников.
+      canDelete: mine || outranks(m.author.id),
     };
   });
 
@@ -414,7 +490,7 @@ function ChatView({ idParam }: { idParam: string }) {
     : '';
 
   return (
-    <div className="pane">
+    <div className="pane" data-chat-theme={theme ?? undefined}>
       <PaneHead
         avatar={chat ? <Monogram username={chat.title} displayName={chat.title} size="sm" /> : null}
         title={chat?.title ?? ''}
@@ -442,6 +518,16 @@ function ChatView({ idParam }: { idParam: string }) {
             >
               <Icon name="search" />
             </button>
+              <button
+                className={themeOpen ? 'icon-btn on' : 'icon-btn'}
+                type="button"
+                aria-expanded={themeOpen}
+                aria-label="Оформление"
+                title="Оформление"
+                onClick={() => setThemeOpen((v) => !v)}
+              >
+                <Icon name="palette" />
+              </button>
             <button
               className={membersOpen ? 'icon-btn on' : 'icon-btn'}
               type="button"
@@ -460,6 +546,13 @@ function ChatView({ idParam }: { idParam: string }) {
         }
       />
 
+      {themeOpen && (
+        <div className="pane-panel">
+          <ThemePicker value={theme} onChange={(next) => void setTheme(next)} />
+          <p className="settings-note">Тема видна только вам — на всех ваших устройствах.</p>
+        </div>
+      )}
+
       {searchOpen && (
         <ConversationSearch
           onSearch={async (q) => (await api.searchChat(chatId, q)).results}
@@ -471,11 +564,11 @@ function ChatView({ idParam }: { idParam: string }) {
         />
       )}
 
-      {pinned && (
+      {pins.length > 0 && (
         <PinnedBar
-          pinned={pinned}
-          onOpen={() => void reveal(pinned.id)}
-          onUnpin={chat?.iAmOwner ? () => void api.unpinChatMessage(chatId).then(() => setPinned(null)).catch(() => undefined) : undefined}
+          pins={pins}
+          onOpen={(id) => void reveal(id)}
+          onUnpin={amAdmin ? (id) => void api.unpinChatMessage(chatId, id).then((r) => setPins(r.pins)).catch(() => undefined) : undefined}
         />
       )}
 
@@ -494,9 +587,21 @@ function ChatView({ idParam }: { idParam: string }) {
                   </span>
                 </Link>
 
-                {m.id === chat.ownerId && <span className="dialog-flag">владелец</span>}
+                {m.role === 'owner' && <span className="dialog-flag">владелец</span>}
+                {m.role === 'admin' && <span className="dialog-flag">админ</span>}
 
-                {chat.iAmOwner && m.id !== user?.id && (
+                {chat.myRole === 'owner' && m.role !== 'owner' && (
+                  <button
+                    className="act"
+                    type="button"
+                    disabled={panelBusy}
+                    onClick={() => void toggleAdmin(m.username, m.role !== 'admin')}
+                  >
+                    {m.role === 'admin' ? 'Снять админа' : 'Сделать админом'}
+                  </button>
+                )}
+
+                {outranks(m.id) && (
                   <button
                     className="act act-danger"
                     type="button"
@@ -519,6 +624,9 @@ function ChatView({ idParam }: { idParam: string }) {
               onPick={(u) => void addMember(u.username)}
             />
           )}
+
+          <InviteBlock chat={chat} canManage={amAdmin} onChange={(invite) => setChat((c) => (c ? { ...c, invite } : c))} />
+          {amAdmin && <GroupRules chat={chat} onChange={setChat} />}
 
           {renaming ? (
             <form className="rename-form" onSubmit={rename}>
@@ -543,7 +651,7 @@ function ChatView({ idParam }: { idParam: string }) {
             </form>
           ) : (
             <div className="members-actions">
-              {chat.iAmOwner && (
+              {amAdmin && (
                 <button
                   className="act"
                   type="button"
@@ -576,9 +684,10 @@ function ChatView({ idParam }: { idParam: string }) {
         loadingMore={loadingMore}
         onLoadOlder={() => void loadOlder()}
         onAction={(action, item) => void act(action, item)}
-        // Закреплять в группе — владельцу, как админу в Телеграме.
-        actions={{ pin: Boolean(chat?.iAmOwner) }}
-        pinnedId={pinned?.id ?? null}
+        selection={selection}
+        // Закреплять в группе — владельцу и администраторам.
+        actions={{ pin: amAdmin, readers: true, reactors: true, link: true }}
+        pinnedIds={pins.map((x) => x.id)}
         jump={jump}
         empty={
           <>
@@ -588,10 +697,52 @@ function ChatView({ idParam }: { idParam: string }) {
         }
       />
 
-      {error && <p className="error pane-error">{error}</p>}
+      {mentionQueue.length > 0 && !selection.active && (
+        <div className="jump-wrap">
+          <button
+            className="jump-mention"
+            type="button"
+            title="К непрочитанному упоминанию"
+            aria-label={`К непрочитанному упоминанию, осталось ${mentionQueue.length}`}
+            onClick={() => {
+              const [next, ...rest] = mentionQueue;
+              setMentionQueue(rest);
+              void reveal(next);
+            }}
+          >
+            @<span className="jump-count">{mentionQueue.length}</span>
+          </button>
+        </div>
+      )}
 
+      {error && <p className="error pane-error">{error}</p>}
+      <PaneNotice text={notice} />
+
+      {selection.active ? (
+        <SelectionBar
+          selection={selection}
+          items={items}
+          from="chat"
+          who={(m) => m.author?.displayName ?? user?.displayName ?? ''}
+          onForward={setForwarding}
+          onDelete={deleteMany}
+        />
+      ) : muted ? (
+        <div className="pane-blocked">
+          <strong>Пишут только администраторы.</strong> Отвечать реакциями можно.
+        </div>
+      ) : (
+        <>
+      {chat && <AutoDeleteNote seconds={chat.autoDelete} />}
+      {chat && chat.slowMode > 0 && chat.myRole === 'member' && (
+        <SlowModeNote slowMode={chat.slowMode} nextPostAt={chat.nextPostAt} />
+      )}
       <ScheduledBar kind="chat" target={chatId} version={scheduledVersion} onSent={refreshList} />
       <Composer
+        key={`chat:${chatId}`}
+        draft={{ kind: 'chat', target: chatId }}
+        albums
+        silent
         placeholder="Сообщение в чат"
         onSchedule={async (text, at) => {
           await api.schedule('chat', chatId, text, at.toISOString());
@@ -605,6 +756,7 @@ function ChatView({ idParam }: { idParam: string }) {
             const res = await api.sendChatSticker(chatId, sticker);
             edits.current += 1;
             setMessages((prev) => (prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message]));
+            afterPost();
             refreshList();
             return true;
           } catch (err) {
@@ -620,6 +772,8 @@ function ChatView({ idParam }: { idParam: string }) {
         onCreatePoll={() => setPollOpen(true)}
         autoFocus
       />
+        </>
+      )}
 
       {pollOpen && chat && (
         <PollDialog
@@ -628,19 +782,150 @@ function ChatView({ idParam }: { idParam: string }) {
             const res = await api.sendChatPoll(chatId, poll);
             edits.current += 1;
             setMessages((prev) => (prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message]));
+            afterPost();
             refreshList();
           }}
           onClose={() => setPollOpen(false)}
         />
       )}
 
+      {readersOf != null && <ReadersDialog chatId={chatId} messageId={readersOf} onClose={() => setReadersOf(null)} />}
+      {reactorsOf && (
+        <ReactionsDialog chatId={chatId} messageId={reactorsOf.id} emoji={reactorsOf.emoji} onClose={() => setReactorsOf(null)} />
+      )}
+
       {forwarding && (
         <ForwardDialog
-          source={{ from: 'chat', id: forwarding.id }}
-          preview={previewText(forwarding.body, forwarding.attachment, forwarding.sticker)}
+          groups={forwarding.groups}
+          preview={forwarding.preview}
           onClose={() => setForwarding(null)}
         />
       )}
     </div>
+  );
+}
+
+/**
+ * Ссылка-приглашение: копирует любой участник (звать людей может каждый),
+ * создаёт, меняет и отключает владелец или администратор. Смена — когда ссылка ушла не туда:
+ * старая сразу перестаёт работать.
+ */
+function InviteBlock({ chat, canManage, onChange }: { chat: Chat; canManage: boolean; onChange: (invite: string | null) => void }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function run(action: () => Promise<{ invite: string | null }>) {
+    setBusy(true);
+    setError(null);
+    try {
+      onChange((await action()).invite);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Не получилось');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (!chat.invite && !canManage) return null;
+
+  return (
+    <div className="invite-block">
+      {error && <p className="error">{error}</p>}
+      {chat.invite ? (
+        <ShareLink path={`join/${chat.invite}`} label="Ссылка-приглашение: по ней вступает любой, кто вошёл" />
+      ) : (
+        <p className="settings-note">По ссылке в группу сможет вступить любой, кому вы её отправите.</p>
+      )}
+      {canManage && (
+        <div className="members-actions">
+          <button className="act" type="button" disabled={busy} onClick={() => void run(() => api.createInvite(chat.id))}>
+            {chat.invite ? 'Сменить ссылку' : 'Создать ссылку-приглашение'}
+          </button>
+          {chat.invite && (
+            <button className="act act-danger" type="button" disabled={busy} onClick={() => void run(() => api.revokeInvite(chat.id))}>
+              Отключить ссылку
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** «10 с», «5 мин», «1 ч» — ступень медленного режима словами. */
+export function slowLabel(seconds: number) {
+  if (seconds === 0) return 'выключен';
+  if (seconds < 60) return `${seconds} с`;
+  if (seconds < 3600) return `${seconds / 60} мин`;
+  return `${seconds / 3600} ч`;
+}
+
+/**
+ * Порядок в группе — владельцу и администраторам: медленный режим и «пишут
+ * только администраторы». Сохраняется сразу, как переключатели в настройках.
+ */
+function GroupRules({ chat, onChange }: { chat: Chat; onChange: (c: Chat) => void }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function save(patch: { slowMode?: number; adminsOnly?: boolean; autoDelete?: number }) {
+    setBusy(true);
+    setError(null);
+    try {
+      onChange((await api.updateChat(chat.id, patch)).chat);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Не удалось сохранить');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="group-rules">
+      {error && <p className="error">{error}</p>}
+      <label className="field">
+        <span>Медленный режим — одно сообщение участника в</span>
+        <select value={chat.slowMode} disabled={busy} onChange={(e) => void save({ slowMode: Number(e.target.value) })}>
+          {SLOW_MODE_OPTIONS.map((s) => (
+            <option key={s} value={s}>
+              {s === 0 ? 'выключен' : slowLabel(s)}
+            </option>
+          ))}
+        </select>
+      </label>
+      <AutoDeleteSelect value={chat.autoDelete} disabled={busy} onChange={(s) => void save({ autoDelete: s })} />
+      <label className="choice">
+        <input
+          type="checkbox"
+          checked={chat.adminsOnly}
+          disabled={busy}
+          onChange={(e) => void save({ adminsOnly: e.target.checked })}
+        />
+        <span>
+          <strong>Пишут только администраторы</strong>
+          <span className="choice-hint">Остальные читают и ставят реакции — группа становится доской объявлений.</span>
+        </span>
+      </label>
+    </div>
+  );
+}
+
+/** Над полем ввода у участника: правило медленного режима и сколько ждать. */
+function SlowModeNote({ slowMode, nextPostAt }: { slowMode: number; nextPostAt: string | null }) {
+  const [now, setNow] = useState(() => Date.now());
+  const until = nextPostAt ? Date.parse(nextPostAt) : 0;
+  const left = Math.ceil((until - now) / 1000);
+
+  useEffect(() => {
+    if (until <= Date.now()) return;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [until]);
+
+  return (
+    <p className="slow-note" role="status">
+      Медленный режим: одно сообщение в {slowLabel(slowMode)}
+      {left > 0 && <> — следующее через {left < 60 ? `${left} с` : `${Math.ceil(left / 60)} мин`}</>}
+    </p>
   );
 }

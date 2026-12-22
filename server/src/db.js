@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { tagsIn } from './hashtags.js';
 import { join } from 'node:path';
 import { dataDir } from './dataDir.js';
 
@@ -9,6 +10,32 @@ export const db = new DatabaseSync(dbFile);
 
 db.exec('PRAGMA journal_mode = WAL');
 db.exec('PRAGMA foreign_keys = ON');
+// Базу пишет и кто-то ещё (резервная копия, sqlite3 в консоли, смоук-тест) —
+// запись ждёт чужую блокировку до пяти секунд, а не падает сразу с «database is locked».
+db.exec('PRAGMA busy_timeout = 5000');
+
+/*
+ * Кэш подготовленных запросов. Код пишет `db.prepare(sql).get(...)` прямо в
+ * обработчиках — так его легко читать, но SQLite каждый раз заново разбирал и
+ * планировал бы один и тот же текст. Замер списка групп (scripts/bench-lists.mjs)
+ * показал: разбор стоил дороже самих запросов. Теперь один текст — один
+ * подготовленный запрос на всё время работы процесса. Это безопасно: запросы
+ * выполняются синхронно и до конца (iterate() в проекте не используется), а
+ * после ALTER TABLE SQLite перепланирует их сам. Потолок — на случай запросов
+ * с переменным текстом (IN (?, ?, …)): старейшие вытесняются.
+ */
+const STATEMENT_CACHE_MAX = 1000;
+const statements = new Map();
+const prepareUncached = db.prepare.bind(db);
+db.prepare = (sql) => {
+  let statement = statements.get(sql);
+  if (!statement) {
+    statement = prepareUncached(sql);
+    if (statements.size >= STATEMENT_CACHE_MAX) statements.delete(statements.keys().next().value);
+    statements.set(sql, statement);
+  }
+  return statement;
+};
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS users (
@@ -194,6 +221,10 @@ ensureColumn('users', 'last_seen_privacy', "TEXT NOT NULL DEFAULT 'all'");
 // С какого устройства открыт сеанс — чтобы в настройках было видно, какой из
 // них чужой. Сырой User-Agent, название из него собирает клиент.
 ensureColumn('sessions', 'user_agent', 'TEXT');
+// Сеанс живёт от последнего использования, а не от входа (auth.js):
+// last_used_at — когда им пользовались, срок — у владельца в users.session_ttl_days.
+ensureColumn('sessions', 'last_used_at', 'TEXT');
+ensureColumn('users', 'session_ttl_days', 'INTEGER');
 /* ─ Каналы ──────────────────────────────────────────────────────────────
  * Авторская лента с подписчиками, как канал в Телеграме: публикует владелец,
  * остальные читают, реагируют и комментируют. Отдельные таблицы, а не записи
@@ -314,11 +345,12 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_chat_folders_user ON chat_folders(user_id, position);
 `);
 
-/* ─ Закреплённое сообщение ──────────────────────────────────────────────
- * Одно на переписку, общее для всех её участников: полоса под шапкой, по
- * нажатию — переход к сообщению. scope_id — пара в ЛС («3-7»), номер чата или
- * канала. Внешнего ключа на message_id нет (три разные таблицы): удалили
- * сообщение — закрепление снимается в том же обработчике (см. pins.js).
+/* ─ Закреплённые сообщения ──────────────────────────────────────────────
+ * Несколько на переписку (до двадцати), общие для всех её участников: полоса
+ * под шапкой, по нажатию — переход к сообщению. scope_id — пара в ЛС («3-7»),
+ * номер чата или канала. Внешнего ключа на message_id нет (три разные
+ * таблицы): удалили сообщение — закрепление снимается в том же обработчике
+ * (см. pins.js).
  */
 db.exec(`
   CREATE TABLE IF NOT EXISTS pinned_messages (
@@ -327,9 +359,28 @@ db.exec(`
     message_id INTEGER NOT NULL,
     pinned_by  INTEGER REFERENCES users(id) ON DELETE SET NULL,
     pinned_at  TEXT NOT NULL,
-    PRIMARY KEY (kind, scope_id)
+    PRIMARY KEY (kind, scope_id, message_id)
   );
 `);
+// Раньше закреплённое было одно — ключ (kind, scope_id). Первичный ключ в
+// SQLite не меняется на месте: таблица пересобирается с тем же содержимым.
+if (!db.prepare('PRAGMA table_info(pinned_messages)').all().some((c) => c.name === 'message_id' && c.pk > 0)) {
+  db.exec(`
+    BEGIN;
+    CREATE TABLE pinned_messages_many (
+      kind       TEXT NOT NULL,
+      scope_id   TEXT NOT NULL,
+      message_id INTEGER NOT NULL,
+      pinned_by  INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      pinned_at  TEXT NOT NULL,
+      PRIMARY KEY (kind, scope_id, message_id)
+    );
+    INSERT INTO pinned_messages_many SELECT kind, scope_id, message_id, pinned_by, pinned_at FROM pinned_messages;
+    DROP TABLE pinned_messages;
+    ALTER TABLE pinned_messages_many RENAME TO pinned_messages;
+    COMMIT;
+  `);
+}
 
 // Действия с сообщениями — одинаково для ЛС и групп (см. messageExtras.js).
 // reply_to_id без внешнего ключа намеренно: ответ переживает удаление того, на
@@ -399,6 +450,21 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_poll_options ON poll_options(poll_id, position);
   CREATE INDEX IF NOT EXISTS idx_poll_votes   ON poll_votes(poll_id, user_id);
 `);
+// Правка записи в ленте: когда текст меняли в последний раз — для «изменено».
+ensureColumn('posts', 'edited_at', 'TEXT');
+
+// Оформление переписки (prefs.js): тема — фон и цвет своих пузырей, у каждого свои.
+ensureColumn('chat_prefs', 'theme', 'TEXT');
+
+// Ответ на комментарий в ленте: на какой комментарий того же поста. Удалили
+// исходный — ответ остаётся, просто перестаёт им быть (SET NULL).
+ensureColumn('comments', 'reply_to_id', 'INTEGER REFERENCES comments(id) ON DELETE SET NULL');
+
+// Викторина (polls.js): опрос с одним правильным ответом и пояснением к нему.
+ensureColumn('polls', 'quiz', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('polls', 'correct_option_id', 'INTEGER');
+ensureColumn('polls', 'explanation', 'TEXT');
+
 // Отложенные сообщения (см. scheduled.js): ждут своего времени и уходят обычным
 // путём. target_id — собеседник, группа или канал по kind; без внешнего ключа,
 // как у настроек чатов, — доступ проверяется в момент отправки.
@@ -429,6 +495,164 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS idx_push_user ON push_subscriptions(user_id);
 `);
+// Номер телефона — вход и регистрация «как в Телеграме» (см. phone.js).
+// password_login: 1 — аккаунт входит и по логину с паролем (все, кто
+// появился до входа по номеру), 0 — только по номеру; пароль у таких —
+// необязательная двухэтапная проверка, а не самостоятельный вход.
+ensureColumn('users', 'phone', 'TEXT');
+db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_phone ON users(phone)');
+ensureColumn('users', 'password_login', 'INTEGER NOT NULL DEFAULT 1');
+// Кто найдёт по номеру и кому номер виден (см. phoneBook.js). По умолчанию —
+// никому: находиться по номеру человек соглашается сам.
+ensureColumn('users', 'phone_find', "TEXT NOT NULL DEFAULT 'nobody'");
+ensureColumn('users', 'phone_show', "TEXT NOT NULL DEFAULT 'nobody'");
+
+// Ссылка-приглашение в группу: случайный код, по которому любой вошедший
+// может вступить. NULL — ссылки нет. Сменить код — старая ссылка перестаёт
+// работать.
+ensureColumn('chats', 'invite_token', 'TEXT');
+
+// Роли и порядок в группе (см. chatRoles.js): администраторы, медленный режим
+// в секундах (0 — выключен), «пишут только администраторы».
+ensureColumn('chat_members', 'role', "TEXT NOT NULL DEFAULT 'member'");
+ensureColumn('chats', 'slow_mode', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('chats', 'admins_only', 'INTEGER NOT NULL DEFAULT 0');
+db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_chats_invite ON chats(invite_token)');
+
+// Предпросмотр ссылок (см. linkPreview.js): кэш по адресу. ok = 0 — страница
+// не отдала превью; такую запись повторяют через час, удачную — через сутки.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS link_previews (
+    url         TEXT PRIMARY KEY,
+    ok          INTEGER NOT NULL,
+    title       TEXT,
+    description TEXT,
+    site_name   TEXT,
+    image_url   TEXT,
+    fetched_at  TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_link_previews_image ON link_previews(image_url);
+`);
+
+// Альбом — несколько фото и видео подряд: отдельные сообщения с общим
+// album_id, как media group в Телеграме (см. messageExtras.js).
+ensureColumn('messages', 'album_id', 'TEXT');
+ensureColumn('chat_messages', 'album_id', 'TEXT');
+ensureColumn('channel_posts', 'album_id', 'TEXT');
+db.exec(`
+  CREATE INDEX IF NOT EXISTS idx_messages_album ON messages(album_id) WHERE album_id IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS idx_chat_messages_album ON chat_messages(album_id) WHERE album_id IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS idx_channel_posts_album ON channel_posts(album_id) WHERE album_id IS NOT NULL;
+`);
+
+// Двухэтапная проверка (twoFactor.js): секрет приложения-аутентификатора,
+// ещё не подтверждённый секрет, когда включена, шаг последнего принятого кода.
+ensureColumn('users', 'totp_secret', 'TEXT');
+ensureColumn('users', 'totp_pending', 'TEXT');
+ensureColumn('users', 'totp_enabled_at', 'TEXT');
+ensureColumn('users', 'totp_last_step', 'INTEGER');
+db.exec(`
+  CREATE TABLE IF NOT EXISTS totp_backup_codes (
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    code_hash  TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    used_at    TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_totp_backup_user ON totp_backup_codes(user_id);
+  CREATE TABLE IF NOT EXISTS totp_tickets (
+    token      TEXT PRIMARY KEY,
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    attempts   INTEGER NOT NULL DEFAULT 0,
+    expires_at TEXT NOT NULL
+  );
+`);
+
+// Бронь старого логина после смены (см. usernames.js). Строка без внешнего
+// ключа на users намеренно не удаляется вместе с аккаунтом: логин удалённого
+// тоже не должен сразу достаться другому.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS username_holds (
+    username TEXT PRIMARY KEY,
+    user_id  INTEGER NOT NULL,
+    until    TEXT NOT NULL
+  );
+`);
+
+// Модерация (см. routes/moderation.js): кто модератор, кого модератор
+// заблокировал, чем кончилась жалоба.
+ensureColumn('users', 'moderator', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('users', 'banned_at', 'TEXT');
+ensureColumn('users', 'ban_reason', 'TEXT');
+ensureColumn('reports', 'resolved_at', 'TEXT');
+ensureColumn('reports', 'resolution', 'TEXT');
+ensureColumn('reports', 'resolved_by', 'INTEGER');
+
+// Запись о звонке в личной переписке (см. calls.js): JSON {video, outcome,
+// duration}. У обычного сообщения — NULL.
+ensureColumn('messages', 'call', 'TEXT');
+
+// Архив чатов (см. prefs.js): когда чат убрали в архив; NULL — не в архиве.
+ensureColumn('chat_prefs', 'archived_at', 'TEXT');
+
+// Автоудаление (см. autoDelete.js): таймер в секундах у переписки, группы и
+// канала и срок у каждого сообщения, отправленного при включённом таймере.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS dm_settings (
+    low_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    high_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    auto_delete INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (low_id, high_id)
+  );
+`);
+ensureColumn('chats', 'auto_delete', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('channels', 'auto_delete', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('messages', 'expires_at', 'TEXT');
+ensureColumn('chat_messages', 'expires_at', 'TEXT');
+ensureColumn('channel_posts', 'expires_at', 'TEXT');
+db.exec(`
+  CREATE INDEX IF NOT EXISTS idx_messages_expires ON messages(expires_at) WHERE expires_at IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS idx_chat_messages_expires ON chat_messages(expires_at) WHERE expires_at IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS idx_channel_posts_expires ON channel_posts(expires_at) WHERE expires_at IS NOT NULL;
+`);
+
+// Черновики (см. drafts.js): по одному на человека и чат.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS drafts (
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    kind       TEXT NOT NULL CHECK (kind IN ('dm', 'chat', 'channel')),
+    target_id  INTEGER NOT NULL,
+    body       TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, kind, target_id)
+  );
+`);
+db.exec(`
+  CREATE TABLE IF NOT EXISTS phone_codes (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    phone      TEXT NOT NULL,
+    purpose    TEXT NOT NULL,
+    user_id    INTEGER REFERENCES users(id) ON DELETE CASCADE,
+    code_hash  TEXT NOT NULL,
+    salt       TEXT NOT NULL,
+    attempts   INTEGER NOT NULL DEFAULT 0,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    used_at    TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_phone_codes ON phone_codes(phone, purpose, id DESC);
+
+  CREATE TABLE IF NOT EXISTS phone_tickets (
+    token      TEXT PRIMARY KEY,
+    kind       TEXT NOT NULL,
+    phone      TEXT NOT NULL,
+    user_id    INTEGER REFERENCES users(id) ON DELETE CASCADE,
+    attempts   INTEGER NOT NULL DEFAULT 0,
+    expires_at TEXT NOT NULL
+  );
+`);
+// Подробности события, которым не хватает ссылок на запись или чат: у «входа
+// с нового устройства» — само устройство ({"device": "Chrome, Windows"}).
+ensureColumn('notifications', 'detail', 'TEXT');
 ensureColumn('notifications', 'message_id', 'INTEGER REFERENCES chat_messages(id) ON DELETE CASCADE');
 
 // Реакция — одна на человека на сообщение, как у Телеграма без подписки:
@@ -455,6 +679,136 @@ ensureColumn('posts', 'media_path', 'TEXT');
 ensureColumn('posts', 'media_type', 'TEXT');
 ensureColumn('posts', 'media_mime', 'TEXT');
 ensureColumn('posts', 'media_name', 'TEXT');
+
+// Снимки записи по порядку — до десяти (routes/posts.js). Колонки posts.media_*
+// по-прежнему хранят первый: на них опираются модерация, выгрузка и старые
+// клиенты. Записи, опубликованные до галерей, переносятся сюда один раз.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS post_media (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    post_id  INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    path     TEXT NOT NULL,
+    type     TEXT NOT NULL,
+    mime     TEXT,
+    name     TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_post_media ON post_media(post_id, position);
+  INSERT INTO post_media (post_id, position, path, type, mime, name)
+  SELECT p.id, 0, p.media_path, p.media_type, p.media_mime, p.media_name FROM posts p
+  WHERE p.media_path IS NOT NULL AND NOT EXISTS (SELECT 1 FROM post_media pm WHERE pm.post_id = p.id);
+`);
+
+// Репосты и цитаты (routes/posts.js). Чистый репост — запись без текста со
+// ссылкой repost_of_id: она уходит вместе с оригиналом по каскаду, а один
+// человек делает репост одной записи один раз (частичный уникальный индекс).
+// Цитата — запись со своим текстом и quote_of_id без внешнего ключа: удалили
+// оригинал — цитата остаётся и показывает «Запись недоступна». id записей —
+// AUTOINCREMENT и не переиспользуются, так что висячая ссылка не укажет на
+// чужую запись.
+ensureColumn('posts', 'repost_of_id', 'INTEGER REFERENCES posts(id) ON DELETE CASCADE');
+ensureColumn('posts', 'quote_of_id', 'INTEGER');
+db.exec(`
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_posts_repost ON posts(repost_of_id, author_id) WHERE repost_of_id IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS idx_posts_quote ON posts(quote_of_id) WHERE quote_of_id IS NOT NULL;
+`);
+
+// Закреплённая запись профиля — одна, своя, не репост (routes/posts.js).
+// Удалили запись — закрепление снимается само.
+ensureColumn('users', 'pinned_post_id', 'INTEGER REFERENCES posts(id) ON DELETE SET NULL');
+
+// Закрытый профиль (privacy.js): записи видят автор и одобренные подписчики,
+// подписка становится заявкой — до ответа владельца она живёт здесь.
+ensureColumn('users', 'private', 'INTEGER NOT NULL DEFAULT 0');
+db.exec(`
+  CREATE TABLE IF NOT EXISTS follow_requests (
+    requester_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    target_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at   TEXT NOT NULL,
+    PRIMARY KEY (requester_id, target_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_follow_requests_target ON follow_requests(target_id, created_at);
+`);
+
+// Отложенные записи ленты (routes/scheduledPosts.js): только текст, ждут своего часа.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS scheduled_posts (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    author_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    body       TEXT NOT NULL,
+    send_at    TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_scheduled_posts_due ON scheduled_posts(send_at);
+  CREATE INDEX IF NOT EXISTS idx_scheduled_posts_author ON scheduled_posts(author_id, send_at);
+`);
+
+// Оформление профиля: обложка (файл в media) и до трёх ссылок (JSON-массив адресов).
+ensureColumn('users', 'cover_path', 'TEXT');
+ensureColumn('users', 'links', 'TEXT');
+
+// Просмотры записей ленты — как channel_post_views: один на человека, счётчик
+// считает людей, а не прокрутки. Свои просмотры автор не набирает.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS post_views (
+    post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    PRIMARY KEY (post_id, user_id)
+  );
+`);
+
+// Черновик записи ленты — один на человека (drafts.js). Отдельной таблицей, а не
+// видом в drafts: там CHECK на виды чатов, а у записи нет цели — она «в ленту».
+db.exec(`
+  CREATE TABLE IF NOT EXISTS post_drafts (
+    user_id    INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    body       TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+`);
+
+// Ветки записей (routes/posts.js): запись продолжает свою предыдущую. Цепочка
+// линейна — у записи не больше одного продолжения (уникальный индекс).
+ensureColumn('posts', 'continues_id', 'INTEGER REFERENCES posts(id) ON DELETE SET NULL');
+db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_posts_continues ON posts(continues_id) WHERE continues_id IS NOT NULL');
+
+// Подписка на теги (routes/tags.js): записи с ними — во вкладке «Подписки».
+db.exec(`
+  CREATE TABLE IF NOT EXISTS tag_follows (
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    tag        TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, tag)
+  );
+`);
+
+// Когда запись посмотрели — для статистики по дням. Просмотры, засчитанные до
+// этой колонки, без даты: в общем числе они есть, в разбивке по дням — нет.
+ensureColumn('post_views', 'created_at', 'TEXT');
+
+// Хэштеги записей (hashtags.js): ключ — для поиска, подпись — как написал автор.
+// Записи, опубликованные до хэштегов, размечаются при запуске; запись с «#» без
+// настоящего тега просто перечитывается — это дешевле отдельной отметки.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS post_tags (
+    post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+    tag     TEXT NOT NULL,
+    label   TEXT NOT NULL,
+    PRIMARY KEY (tag, post_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_post_tags_post ON post_tags(post_id);
+`);
+{
+  const insertTag = db.prepare('INSERT OR IGNORE INTO post_tags (post_id, tag, label) VALUES (?, ?, ?)');
+  const untagged = db.prepare(`
+    SELECT p.id, p.body FROM posts p
+    WHERE p.body LIKE '%#%' AND NOT EXISTS (SELECT 1 FROM post_tags t WHERE t.post_id = p.id)
+  `).all();
+  for (const post of untagged) {
+    for (const { tag, label } of tagsIn(post.body)) insertTag.run(post.id, tag, label);
+  }
+}
+
 
 /* ─ Полнотекстовый индекс записей ──────────────────────────────────────────
  *

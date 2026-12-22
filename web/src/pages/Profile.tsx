@@ -1,13 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
-import { api, ApiError, type ArchiveMonth, type BlockedUser, type User } from '../api';
+import { api, ApiError, type ArchiveMonth, type BlockedUser, type User, type Post } from '../api';
 import { ArchivePanel } from '../components/ArchivePanel';
 import { Monogram } from '../components/Monogram';
+import { FollowListDialog, type FollowSide } from '../components/FollowListDialog';
 import { PostRow } from '../components/PostRow';
+import { Icon } from '../components/Icon';
+import { LINKS_MAX, linkLabel, normalizeLinks } from '../profileLinks';
 import { ReportDialog } from '../components/ReportDialog';
 import { useSession } from '../session';
 import { joinedOn, monthLabel, plural, yearOf } from '../time';
+import { formatPhone } from '../phone';
 import { usePostStream } from '../usePostStream';
 
 const YEAR_ONLY = /^\d{4}$/;
@@ -20,10 +24,13 @@ export function Profile() {
   const { username = '' } = useParams();
   const { user: me, setUser, refreshBadges } = useSession();
   const [profile, setProfile] = useState<User | null>(null);
+  /** Закреплённая запись — наверху ленты профиля, пока не выбран период. */
+  const [pinned, setPinned] = useState<Post | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
   const [followError, setFollowError] = useState<string | null>(null);
   const [followBusy, setFollowBusy] = useState(false);
+  const [followList, setFollowList] = useState<FollowSide | null>(null);
   const [blockBusy, setBlockBusy] = useState(false);
   const [blockError, setBlockError] = useState<string | null>(null);
   const [reporting, setReporting] = useState(false);
@@ -64,18 +71,41 @@ export function Profile() {
   useEffect(() => {
     let cancelled = false;
     setProfile(null);
+    setPinned(null);
     setError(null);
     setEditing(false);
 
     api
       .profile(username)
-      .then((res) => !cancelled && setProfile(res.user))
+      .then((res) => {
+        if (cancelled) return;
+        setProfile(res.user);
+        setPinned(res.pinnedPost ?? null);
+      })
       .catch((err) => !cancelled && setError(err instanceof ApiError ? err.message : 'Ошибка загрузки'));
 
     return () => {
       cancelled = true;
     };
   }, [username]);
+
+  /**
+   * Правка записи в профиле: та же, что в ленте, плюс закрепление — запись
+   * переезжает наверх (прежняя закреплённая теряет флаг) или возвращается в
+   * общий порядок. Откат неудачного запроса приходит сюда же обратным флагом.
+   */
+  function patchPost(id: number, changes: Partial<Post>) {
+    stream.patch(id, changes);
+    if (changes.pinned === true) {
+      if (pinned && pinned.id !== id) stream.patch(pinned.id, { pinned: false });
+      const base = pinned?.id === id ? pinned : stream.posts.find((x) => x.id === id);
+      if (base) setPinned({ ...base, ...changes });
+    } else if (changes.pinned === false) {
+      if (pinned?.id === id) setPinned(null);
+    } else if (pinned?.id === id) {
+      setPinned({ ...pinned, ...changes });
+    }
+  }
 
   if (error) return <p className="error">{error}</p>;
   if (!profile) return <p className="empty" style={{ marginLeft: 0 }}>Загружаю…</p>;
@@ -95,23 +125,60 @@ export function Profile() {
   const at = steps.indexOf(period);
   const earlier = at >= 0 ? steps[at + 1] : undefined;
   const later = at > 0 ? steps[at - 1] : undefined;
+  // Закреплённая — наверху и только во всей ленте: в выбранном месяце её
+  // место там, где она написана. Ниже, в общем порядке, она не повторяется.
+  const showPinned = pinned != null && !period;
+  const listed = showPinned ? stream.posts.filter((x) => x.id !== pinned.id) : stream.posts;
   const followers = profile.followerCount ?? 0;
   const following = profile.followingCount ?? 0;
 
+  /** Подписались или отписались в списке — у своего профиля меняется «подписки». */
+  async function refreshCounts() {
+    if (!profile) return;
+    try {
+      const res = await api.profile(profile.username);
+      setProfile((p) => (p ? { ...p, followerCount: res.user.followerCount, followingCount: res.user.followingCount, followedByMe: res.user.followedByMe } : p));
+    } catch {
+      // счётчики подтянутся при следующем открытии профиля
+    }
+  }
+
   async function toggleFollow() {
     if (!profile || followBusy) return;
-    const next = !profile.followedByMe;
+    // Заявка на закрытый профиль отзывается той же кнопкой.
+    const next = !(profile.followedByMe || profile.requestedByMe);
+    const wasRequested = Boolean(profile.requestedByMe);
 
     setFollowBusy(true);
     setFollowError(null);
     // Optimistic: the button answers the click, then the server confirms.
-    setProfile((p) => (p ? { ...p, followedByMe: next, followerCount: (p.followerCount ?? 0) + (next ? 1 : -1) } : p));
+    // У закрытого профиля счётчик не меняется: заявка — ещё не подписка.
+    setProfile((p) =>
+      p
+        ? p.private && !p.followedByMe
+          ? { ...p, requestedByMe: next }
+          : { ...p, followedByMe: next, followerCount: (p.followerCount ?? 0) + (next ? 1 : -1) }
+        : p,
+    );
 
     try {
       const res = await api.setFollow(profile.username, next);
-      setProfile((p) => (p ? { ...p, followedByMe: res.followedByMe, followerCount: res.followerCount } : p));
+      const nowFollowing = res.followedByMe;
+      setProfile((p) =>
+        p
+          ? {
+              ...p,
+              followedByMe: nowFollowing,
+              requestedByMe: Boolean(res.requested),
+              followerCount: res.followerCount,
+              // Отписка от закрытого прячет его записи сразу.
+              canSeePosts: p.private ? nowFollowing : p.canSeePosts,
+            }
+          : p,
+      );
+      if (profile.private && !nowFollowing && profile.followedByMe) setReloadKey((k) => k + 1);
     } catch (err) {
-      setProfile((p) => (p ? { ...p, followedByMe: !next, followerCount: followers } : p));
+      setProfile((p) => (p ? { ...p, followedByMe: !next && !wasRequested, requestedByMe: wasRequested, followerCount: followers } : p));
       setFollowError(err instanceof ApiError ? err.message : 'Не удалось изменить подписку');
     } finally {
       setFollowBusy(false);
@@ -154,6 +221,16 @@ export function Profile() {
 
   return (
     <>
+      {followList && (
+        <FollowListDialog
+          username={profile.username}
+          side={followList}
+          counts={{ followers, following }}
+          onClose={() => setFollowList(null)}
+          onChanged={() => void refreshCounts()}
+        />
+      )}
+      {profile.coverUrl && <img className="profile-cover" src={profile.coverUrl} alt="" />}
       <div className="profile-head">
         {isMe ? (
           <AvatarEditor
@@ -180,26 +257,53 @@ export function Profile() {
               profile={profile}
               onCancel={() => setEditing(false)}
               onSaved={(updated) => {
-                setProfile({ ...updated, postCount: count });
+                // Слиянием, а не заменой: в ответе правки нет счётчиков и
+                // флагов профиля — без этого после «Сохранить» было бы «0 подписчиков».
+                setProfile((p) => (p ? { ...p, ...updated, postCount: count } : p));
                 setUser(updated);
                 setEditing(false);
               }}
+              onCover={(updated) => setProfile((p) => (p ? { ...p, coverUrl: updated.coverUrl ?? null } : p))}
             />
           ) : (
             <>
-              <h1 className="profile-name">{profile.displayName}</h1>
+              <h1 className="profile-name">
+                {profile.displayName}
+                {profile.private && (
+                  <span className="profile-lock" title="Закрытый профиль: записи видят только подписчики" role="img" aria-label="Закрытый профиль">
+                    <Icon name="lock" size={18} />
+                  </span>
+                )}
+              </h1>
               <p className="profile-handle">@{profile.username}</p>
+              {profile.phone && (
+                <p className="profile-phone">
+                  <a href={`tel:${profile.phone}`}>{formatPhone(profile.phone)}</a>
+                </p>
+              )}
               {profile.bio && <p className="profile-bio">{profile.bio}</p>}
+              {profile.links && profile.links.length > 0 && (
+                <ul className="profile-links">
+                  {profile.links.map((href) => (
+                    <li key={href}>
+                      <a href={href} target="_blank" rel="me noopener noreferrer nofollow">
+                        <Icon name="link" size={15} />
+                        {linkLabel(href)}
+                      </a>
+                    </li>
+                  ))}
+                </ul>
+              )}
               <p className="profile-meta">
                 <span>
                   {count} {plural(count, 'пост', 'поста', 'постов')}
                 </span>
-                <span>
+                <button className="profile-count" type="button" onClick={() => setFollowList('followers')}>
                   {followers} {plural(followers, 'подписчик', 'подписчика', 'подписчиков')}
-                </span>
-                <span>
+                </button>
+                <button className="profile-count" type="button" onClick={() => setFollowList('following')}>
                   {following} {plural(following, 'подписка', 'подписки', 'подписок')}
-                </span>
+                </button>
                 <span>с {joinedOn(profile.createdAt)}</span>
               </p>
 
@@ -231,20 +335,34 @@ export function Profile() {
 
               <div className="profile-actions">
                 {isMe ? (
-                  <button className="btn ghost" type="button" onClick={() => setEditing(true)}>
-                    Редактировать профиль
-                  </button>
+                  <>
+                    <button className="btn ghost" type="button" onClick={() => setEditing(true)}>
+                      Редактировать профиль
+                    </button>
+                    {profile.private && (
+                      <Link className="btn ghost" to="/requests">
+                        Заявки на подписку
+                      </Link>
+                    )}
+                  </>
                 ) : (
                   <>
                     {!profile.blockedByMe && !profile.blocksMe && (
                       <>
                         <button
-                          className={profile.followedByMe ? 'btn ghost' : 'btn'}
+                          className={profile.followedByMe || profile.requestedByMe ? 'btn ghost' : 'btn'}
                           type="button"
                           onClick={() => void toggleFollow()}
                           disabled={followBusy}
+                          title={profile.requestedByMe ? 'Нажмите, чтобы отозвать заявку' : undefined}
                         >
-                          {profile.followedByMe ? 'Отписаться' : 'Подписаться'}
+                          {profile.followedByMe
+                            ? 'Отписаться'
+                            : profile.requestedByMe
+                              ? 'Заявка отправлена'
+                              : profile.private
+                                ? 'Попросить подписку'
+                                : 'Подписаться'}
                         </button>
                         <Link className="btn ghost" to={`/messages/${profile.username}`}>
                           Написать
@@ -324,7 +442,14 @@ export function Profile() {
 
         {stream.loading ? (
           <p className="empty">Загружаю…</p>
-        ) : stream.posts.length === 0 ? (
+        ) : !isMe && profile.private && profile.canSeePosts === false && !profile.blockedByMe && !profile.blocksMe ? (
+          <p className="empty">
+            <strong>Это закрытый профиль.</strong>
+            {profile.requestedByMe
+              ? 'Заявка отправлена — записи откроются, когда владелец её примет.'
+              : 'Записи видят только подписчики, которых принял владелец. Попросите подписку.'}
+          </p>
+        ) : stream.posts.length === 0 && !showPinned ? (
           // Пустая лента у заблокированного — не «постов нет», а «их не видно»:
           // подменять причину значит врать человеку о его же действии.
           profile.blockedByMe || profile.blocksMe ? (
@@ -344,13 +469,15 @@ export function Profile() {
             </p>
           )
         ) : (
-          stream.posts.map((post) => (
+          [...(showPinned ? [pinned] : []), ...listed].map((post) => (
             <PostRow
               key={post.id}
               post={post}
+              pinnedMark={showPinned && post.id === pinned.id}
               canDelete={isMe}
-              onPatch={stream.patch}
+              onPatch={patchPost}
               onDelete={async (id) => {
+                if (pinned?.id === id) setPinned(null);
                 const month = post.createdAt.slice(0, 7);
                 if (!(await stream.remove(id))) return;
                 setProfile((p) => (p ? { ...p, postCount: Math.max(0, (p.postCount ?? 1) - 1) } : p));
@@ -544,26 +671,87 @@ function AvatarEditor({ profile, onChanged }: { profile: User; onChanged: (user:
   );
 }
 
+/** Обложка — в форме правки: загружается сразу, как и аватар, без «Сохранить». */
+const MAX_COVER = 8 * 1024 * 1024;
+
+function CoverPicker({ profile, onChanged }: { profile: User; onChanged: (user: User) => void }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const input = useRef<HTMLInputElement>(null);
+
+  async function run(action: () => Promise<{ user: User }>) {
+    setBusy(true);
+    setError(null);
+    try {
+      onChanged((await action()).user);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Не удалось сменить обложку');
+    } finally {
+      setBusy(false);
+      if (input.current) input.current.value = '';
+    }
+  }
+
+  function pick(file: File | null) {
+    if (!file) return;
+    if (!file.type.startsWith('image/')) return setError('Обложка — только изображение');
+    if (file.size > MAX_COVER) return setError('Изображение больше 8 МБ');
+    void run(() => api.setCover(file));
+  }
+
+  return (
+    <div className="field cover-field">
+      <span>Обложка</span>
+      <div className="cover-actions">
+        <button className="btn ghost small" type="button" disabled={busy} onClick={() => input.current?.click()}>
+          {busy ? 'Загружаю…' : profile.coverUrl ? 'Сменить обложку' : 'Выбрать обложку'}
+        </button>
+        {profile.coverUrl && (
+          <button className="post-delete" type="button" disabled={busy} onClick={() => void run(() => api.removeCover())}>
+            Убрать обложку
+          </button>
+        )}
+      </div>
+      <input
+        ref={input}
+        className="sr-only"
+        type="file"
+        aria-label="Файл обложки"
+        accept="image/jpeg,image/png,image/gif,image/webp"
+        onChange={(e) => pick(e.target.files?.[0] ?? null)}
+      />
+      {error && <p className="error">{error}</p>}
+    </div>
+  );
+}
+
 function ProfileForm({
   profile,
   onSaved,
   onCancel,
+  onCover,
 }: {
   profile: User;
   onSaved: (user: User) => void;
   onCancel: () => void;
+  onCover: (user: User) => void;
 }) {
   const [displayName, setDisplayName] = useState(profile.displayName);
   const [bio, setBio] = useState(profile.bio);
+  // Три поля всегда: пустые — просто не сохраняются.
+  const [links, setLinks] = useState<string[]>(() => [...(profile.links ?? []), '', '', ''].slice(0, LINKS_MAX));
+  const [cover, setCover] = useState(profile);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   async function save(e: FormEvent) {
     e.preventDefault();
+    const checked = normalizeLinks(links);
+    if ('error' in checked) return setError(checked.error);
     setBusy(true);
     setError(null);
     try {
-      const res = await api.updateProfile({ displayName, bio });
+      const res = await api.updateProfile({ displayName, bio, links: checked.links });
       onSaved(res.user);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Не удалось сохранить');
@@ -585,6 +773,30 @@ function ProfileForm({
         <span>О себе</span>
         <textarea value={bio} onChange={(e) => setBio(e.target.value)} maxLength={200} rows={3} />
       </label>
+
+      <fieldset className="field links-field">
+        <legend>Ссылки — до трёх</legend>
+        {links.map((value, i) => (
+          <input
+            key={i}
+            type="text"
+            inputMode="url"
+            value={value}
+            aria-label={`Ссылка ${i + 1}`}
+            placeholder={i === 0 ? 't.me/вы или адрес сайта' : ''}
+            maxLength={200}
+            onChange={(e) => setLinks((prev) => prev.map((x, j) => (j === i ? e.target.value : x)))}
+          />
+        ))}
+      </fieldset>
+
+      <CoverPicker
+        profile={cover}
+        onChanged={(updated) => {
+          setCover(updated);
+          onCover(updated);
+        }}
+      />
 
       <div style={{ display: 'flex', gap: '0.75rem' }}>
         <button className="btn" type="submit" disabled={busy}>

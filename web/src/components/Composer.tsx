@@ -2,9 +2,15 @@ import { useEffect, useRef, useState } from 'react';
 import { api, ApiError, type MediaKind, type Post } from '../api';
 import { useSession } from '../session';
 import { Monogram } from './Monogram';
+import { Icon } from './Icon';
+import { ScheduleDialog } from './Scheduled';
+import { fullDate } from '../time';
+import { usePostDraft } from '../postDraft';
 
 const LIMIT = 500;
 const MAX_BYTES = 40 * 1024 * 1024;
+/** Фото и видео в записи — до десяти; аудио — одно и отдельно. */
+const FILES_MAX = 10;
 
 const ACCEPT = 'image/jpeg,image/png,image/gif,image/webp,video/mp4,video/webm,audio/mpeg,audio/ogg,audio/wav';
 
@@ -31,59 +37,87 @@ function Clip() {
   );
 }
 
-export function Composer({ onPublished }: { onPublished: (post: Post) => void }) {
+export function Composer({ onPublished, onScheduled }: { onPublished: (post: Post) => void; onScheduled?: () => void }) {
   const { user } = useSession();
   const [text, setText] = useState('');
-  const [file, setFile] = useState<File | null>(null);
-  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [files, setFiles] = useState<File[]>([]);
+  /** Окно «Опубликовать позже». */
+  const [scheduling, setScheduling] = useState(false);
+  /** «Запись выйдет …» — после того как отложили. */
+  const [scheduledNote, setScheduledNote] = useState<string | null>(null);
+  const [previews, setPreviews] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
+  const draft = usePostDraft(text, setText, Boolean(user));
 
   // The object URL is a live handle to the file; letting it pile up leaks memory.
   useEffect(() => {
-    if (!file) {
-      setPreviewUrl(null);
-      return;
-    }
-    const url = URL.createObjectURL(file);
-    setPreviewUrl(url);
-    return () => URL.revokeObjectURL(url);
-  }, [file]);
+    const urls = files.map((f) => URL.createObjectURL(f));
+    setPreviews(urls);
+    return () => urls.forEach((u) => URL.revokeObjectURL(u));
+  }, [files]);
 
   if (!user) return null;
 
   const left = LIMIT - text.length;
-  const kind = file ? kindOf(file) : null;
   // A post needs text or a file — not necessarily both.
-  const canSend = (text.trim().length > 0 || Boolean(file)) && left >= 0 && !sending;
+  const canSend = (text.trim().length > 0 || files.length > 0) && left >= 0 && !sending;
 
-  function pick(selected: File | null) {
+  /** Добавить файлы: до десяти фото и видео — галереей; аудио — только одно и само по себе. */
+  function pick(selected: FileList | null) {
     setError(null);
-    if (!selected) return;
-
-    if (!kindOf(selected)) {
+    const list = [...(selected ?? [])];
+    if (list.length === 0) return;
+    const bad = list.find((f) => !kindOf(f));
+    if (bad) {
       setError('Такой формат не поддерживается. Можно jpg, png, gif, webp, mp4, webm, mp3, ogg, wav.');
       return;
     }
-    if (selected.size > MAX_BYTES) {
-      setError(`Файл ${mb(selected.size)} — это больше предела в ${mb(MAX_BYTES)}.`);
+    const big = list.find((f) => f.size > MAX_BYTES);
+    if (big) {
+      setError(`Файл ${mb(big.size)} — это больше предела в ${mb(MAX_BYTES)}.`);
       return;
     }
-    setFile(selected);
+    const next = [...files, ...list];
+    if (next.length > 1 && next.some((f) => kindOf(f) === 'audio')) {
+      setError('Аудио публикуется отдельно — одно, без фото и видео.');
+      return;
+    }
+    if (next.length > FILES_MAX) setError(`В записи не больше ${FILES_MAX} фото и видео — лишние не добавлены.`);
+    setFiles(next.slice(0, FILES_MAX));
+    if (fileInput.current) fileInput.current.value = '';
+  }
+
+  function removeFile(index: number) {
+    setFiles((prev) => prev.filter((_, i) => i !== index));
   }
 
   function clearFile() {
-    setFile(null);
+    setFiles([]);
     if (fileInput.current) fileInput.current.value = '';
+  }
+
+  // Отложить можно только текст — как и сообщение: файл неделю на диске ради
+  // одной записи — лишняя уборка.
+  const canSchedule = Boolean(onScheduled) && text.trim().length > 0 && files.length === 0 && left >= 0 && !sending;
+
+  async function schedule(at: Date) {
+    await api.schedulePost(text.trim(), at);
+    draft.forget();
+    setText('');
+    setScheduledNote(`Запись выйдет ${fullDate(at.toISOString())}.`);
+    onScheduled?.();
   }
 
   async function publish() {
     if (!canSend) return;
+    setScheduledNote(null);
     setSending(true);
     setError(null);
     try {
-      const { post } = await api.createPost(text.trim(), file);
+      const { post } = await api.createPost(text.trim(), files);
+      draft.forget();
       setText('');
       clearFile();
       onPublished(post);
@@ -95,7 +129,7 @@ export function Composer({ onPublished }: { onPublished: (post: Post) => void })
   }
 
   return (
-    <div className="rail-row composer">
+    <div className="rail-row post-composer">
       <Monogram username={user.username} displayName={user.displayName} avatarUrl={user.avatarUrl} />
       <form
         onSubmit={(e) => {
@@ -120,23 +154,59 @@ export function Composer({ onPublished }: { onPublished: (post: Post) => void })
           }}
         />
 
-        {file && previewUrl && (
+        {draft.restored && (
+          <p className="composer-draft" role="status">
+            Черновик с прошлого раза.{' '}
+            <button className="btn link" type="button" onClick={draft.discard}>
+              Очистить
+            </button>
+          </p>
+        )}
+
+        {files.length === 1 && previews[0] && (
           <div className="attach-preview">
-            {kind === 'image' && <img src={previewUrl} alt="" />}
-            {kind === 'video' && <video src={previewUrl} controls preload="metadata" />}
-            {kind === 'audio' && <audio src={previewUrl} controls preload="metadata" />}
+            {kindOf(files[0]) === 'image' && <img src={previews[0]} alt="" />}
+            {kindOf(files[0]) === 'video' && <video src={previews[0]} controls preload="metadata" />}
+            {kindOf(files[0]) === 'audio' && <audio src={previews[0]} controls preload="metadata" />}
 
             <div className="attach-info">
-              <span className="attach-name">{file.name}</span>
-              <span className="attach-size">{mb(file.size)}</span>
+              <span className="attach-name">{files[0].name}</span>
+              <span className="attach-size">{mb(files[0].size)}</span>
               <button className="post-delete" type="button" onClick={clearFile}>
                 Убрать
               </button>
             </div>
           </div>
         )}
+        {files.length > 1 && (
+          <div className="attach-preview">
+            <ul className="attach-grid">
+              {files.map((f, i) => (
+                <li key={`${f.name}-${i}`}>
+                  {kindOf(f) === 'video' ? <video src={previews[i]} muted preload="metadata" /> : <img src={previews[i]} alt="" />}
+                  <button className="attach-remove" type="button" aria-label={`Убрать ${f.name}`} onClick={() => removeFile(i)}>
+                    ×
+                  </button>
+                </li>
+              ))}
+            </ul>
+            <div className="attach-info">
+              <span className="attach-name">
+                Галерея: {files.length} из {FILES_MAX}
+              </span>
+              <button className="post-delete" type="button" onClick={clearFile}>
+                Убрать все
+              </button>
+            </div>
+          </div>
+        )}
 
         {error && <p className="error" style={{ marginTop: '0.75rem' }}>{error}</p>}
+        {scheduledNote && (
+          <p className="settings-status" role="status" style={{ marginTop: '0.75rem' }}>
+            {scheduledNote}
+          </p>
+        )}
 
         <div className="composer-foot">
           <input
@@ -145,17 +215,30 @@ export function Composer({ onPublished }: { onPublished: (post: Post) => void })
             id="composer-file"
             type="file"
             accept={ACCEPT}
-            onChange={(e) => pick(e.target.files?.[0] ?? null)}
+            multiple
+            onChange={(e) => pick(e.target.files)}
           />
           <button
             className="act attach-btn"
             type="button"
             onClick={() => fileInput.current?.click()}
-            title="Фото, видео или аудио"
+            title="Фото и видео (до десяти) или аудио"
           >
             <Clip />
             <span className="sr-only">Прикрепить файл</span>
           </button>
+          {onScheduled && (
+            <button
+              className="act attach-btn"
+              type="button"
+              disabled={!canSchedule}
+              title={files.length > 0 ? 'Отложить можно только текст — запись с файлами выходит сразу' : 'Опубликовать позже'}
+              onClick={() => setScheduling(true)}
+            >
+              <Icon name="clock" size={18} />
+              <span className="sr-only">Опубликовать позже</span>
+            </button>
+          )}
 
           {left <= 100 && (
             <span className={left < 0 ? 'counter over' : 'counter'}>{left}</span>
@@ -165,6 +248,15 @@ export function Composer({ onPublished }: { onPublished: (post: Post) => void })
           </button>
         </div>
       </form>
+      {scheduling && (
+        <ScheduleDialog
+          title="Опубликовать позже"
+          preview={text.trim()}
+          submitLabel="Запланировать"
+          onSubmit={schedule}
+          onClose={() => setScheduling(false)}
+        />
+      )}
     </div>
   );
 }

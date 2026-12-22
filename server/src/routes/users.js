@@ -5,6 +5,9 @@ import { requireAuth, publicUser } from '../auth.js';
 import { blockPairSql, isBlockedPair } from '../blocks.js';
 import { deleteUpload, publicUrl, storeUpload } from '../media.js';
 import { dropNotification, notify } from '../notifications.js';
+import { POST_COLUMNS, POST_VISIBLE_SQL, REPOST_VISIBLE_SQL, serialize } from './posts.js';
+import { canSeeAuthor } from '../privacy.js';
+import { findByPhones, LOOKUP_MAX, visiblePhone } from '../phoneBook.js';
 import * as v from '../validate.js';
 
 export const router = Router();
@@ -13,6 +16,42 @@ const avatarUpload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 5 * 1024 * 1024, files: 1 },
 });
+
+// Обложка шире аватара — и предел у неё больше.
+const coverUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 8 * 1024 * 1024, files: 1 },
+});
+
+/**
+ * Ссылки профиля: до трёх адресов http(s), каждый до 200 знаков. Адрес без
+ * схемы («t.me/nina») получает https:// — так их и пишут. Повторы убираются.
+ * Другие схемы (javascript:, mailto:) — отказ: ссылка в профиле ведёт на сайт.
+ */
+export const LINKS_MAX = 3;
+
+function readLinks(raw) {
+  if (!Array.isArray(raw)) throw v.bad('Ссылки — список адресов');
+  const out = [];
+  for (const item of raw) {
+    const text = String(item ?? '').trim();
+    if (!text) continue;
+    if (text.length > 200) throw v.bad('Ссылка длиннее 200 знаков');
+    const withScheme = /^[a-z][a-z0-9+.-]*:/i.test(text) ? text : `https://${text}`;
+    let url;
+    try {
+      url = new URL(withScheme);
+    } catch {
+      throw v.bad(`Не похоже на адрес: ${text}`);
+    }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') throw v.bad('Ссылка — только на сайт: http или https');
+    if (!url.hostname.includes('.')) throw v.bad(`Не похоже на адрес: ${text}`);
+    const href = url.toString();
+    if (!out.includes(href)) out.push(href);
+  }
+  if (out.length > LINKS_MAX) throw v.bad(`Ссылок — не больше ${LINKS_MAX}`);
+  return out;
+}
 
 const followerCount = (id) => db.prepare('SELECT COUNT(*) AS c FROM follows WHERE followee_id = ?').get(id).c;
 const followingCount = (id) => db.prepare('SELECT COUNT(*) AS c FROM follows WHERE follower_id = ?').get(id).c;
@@ -32,9 +71,12 @@ router.patch('/me', requireAuth, (req, res, next) => {
   try {
     const displayName = v.str(req.body?.displayName, 'имя', { min: 1, max: 40 });
     const bio = v.str(req.body?.bio ?? '', 'о себе', { max: 200 });
+    // Ссылки меняются, только если присланы: старый клиент шлёт имя и «о себе».
+    const links = req.body?.links !== undefined ? readLinks(req.body.links) : null;
 
     db.prepare('UPDATE users SET display_name = ?, bio = ? WHERE id = ?')
       .run(displayName, bio, req.user.id);
+    if (links) db.prepare('UPDATE users SET links = ? WHERE id = ?').run(links.length ? JSON.stringify(links) : null, req.user.id);
 
     const user = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
     res.json({ user: publicUser(user) });
@@ -58,6 +100,27 @@ router.put('/me/avatar', requireAuth, avatarUpload.single('avatar'), async (req,
   } catch (err) {
     next(err);
   }
+});
+
+/** Обложка профиля — широкая картинка над именем. Прежний файл стирается. */
+router.put('/me/cover', requireAuth, coverUpload.single('cover'), async (req, res, next) => {
+  try {
+    if (!req.file) return res.status(400).json({ error: 'Файл не получен' });
+    const stored = await storeUpload(req.file.buffer, { allowedKinds: ['image'], into: 'media' });
+    const previous = db.prepare('SELECT cover_path FROM users WHERE id = ?').get(req.user.id);
+    db.prepare('UPDATE users SET cover_path = ? WHERE id = ?').run(stored.filename, req.user.id);
+    deleteUpload('media', previous?.cover_path);
+    res.json({ user: publicUser(db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id)) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.delete('/me/cover', requireAuth, (req, res) => {
+  const previous = db.prepare('SELECT cover_path FROM users WHERE id = ?').get(req.user.id);
+  db.prepare('UPDATE users SET cover_path = NULL WHERE id = ?').run(req.user.id);
+  deleteUpload('media', previous?.cover_path);
+  res.json({ user: publicUser(db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id)) });
 });
 
 router.delete('/me/avatar', requireAuth, (req, res) => {
@@ -110,6 +173,84 @@ router.get('/search', (req, res) => {
   res.json({ users: scored.map(({ row }) => person(row)) });
 });
 
+/**
+ * Найти людей по номерам — набранному в поиске или выбранным из контактов.
+ * Только целиком и только тех, кто разрешил (см. phoneBook.js). В ответе —
+ * номер, по которому человек нашёлся: его прислал сам спрашивающий, и без него
+ * не сопоставить найденного с контактом.
+ */
+router.post('/by-phone', requireAuth, (req, res) => {
+  const phones = req.body?.phones;
+  if (!Array.isArray(phones) || phones.length === 0 || phones.length > LOOKUP_MAX || !phones.every((x) => typeof x === 'string')) {
+    return res.status(400).json({ error: `Номера — списком строк, от 1 до ${LOOKUP_MAX}` });
+  }
+  const followed = new Set(
+    db.prepare('SELECT followee_id AS id FROM follows WHERE follower_id = ?').all(req.user.id).map((r) => r.id),
+  );
+  res.json({
+    users: findByPhones(req.user.id, phones).map((row) => ({
+      ...person(row),
+      phone: row.phone,
+      followedByMe: followed.has(row.id),
+    })),
+  });
+});
+
+/* ─ Заявки на подписку ───────────────────────────────────────────────────
+ * Только у закрытого профиля. Принять — заявитель становится подписчиком и
+ * получает «принял(а) вашу заявку»; отклонить — заявка тихо исчезает, как в
+ * любой соцсети: отказ не сообщают. Убрать подписчика — его подписка
+ * снимается, тоже без события.
+ */
+router.get('/me/follow-requests', requireAuth, (req, res) => {
+  const rows = db.prepare(`
+    SELECT u.id, u.username, u.display_name, u.bio, u.avatar_path, u.created_at, fr.created_at AS requested_at
+    FROM follow_requests fr JOIN users u ON u.id = fr.requester_id
+    WHERE fr.target_id = ?
+    ORDER BY fr.created_at DESC
+  `).all(req.user.id);
+  res.json({
+    users: rows.map((r) => ({
+      id: r.id, username: r.username, displayName: r.display_name, bio: r.bio ?? '',
+      avatarUrl: publicUrl('avatar', r.avatar_path), createdAt: r.created_at, requestedAt: r.requested_at,
+    })),
+  });
+});
+
+const requesterOf = (req) => db.prepare(`
+  SELECT u.id FROM follow_requests fr JOIN users u ON u.id = fr.requester_id
+  WHERE fr.target_id = ? AND u.username = ?
+`).get(req.user.id, String(req.params.username).toLowerCase());
+
+router.post('/me/follow-requests/:username/accept', requireAuth, (req, res) => {
+  const who = requesterOf(req);
+  if (!who) return res.status(404).json({ error: 'Заявки нет' });
+  acceptRequest(who.id, req.user.id);
+  res.json({ ok: true, followerCount: followerCount(req.user.id) });
+});
+
+router.delete('/me/follow-requests/:username', requireAuth, (req, res) => {
+  const who = requesterOf(req);
+  if (!who) return res.status(404).json({ error: 'Заявки нет' });
+  db.prepare('DELETE FROM follow_requests WHERE requester_id = ? AND target_id = ?').run(who.id, req.user.id);
+  dropNotification({ userId: req.user.id, actorId: who.id, kind: 'follow_request' });
+  res.json({ ok: true });
+});
+
+router.delete('/me/followers/:username', requireAuth, (req, res) => {
+  const who = db.prepare('SELECT id FROM users WHERE username = ?').get(String(req.params.username).toLowerCase());
+  if (!who) return res.status(404).json({ error: 'Пользователь не найден' });
+  db.prepare('DELETE FROM follows WHERE follower_id = ? AND followee_id = ?').run(who.id, req.user.id);
+  res.json({ ok: true, followerCount: followerCount(req.user.id) });
+});
+
+/** Заявка принята: подписка, а заявителю — событие. Экспорт — для «открыть профиль» в настройках. */
+export function acceptRequest(requesterId, targetId) {
+  db.prepare('INSERT OR IGNORE INTO follows (follower_id, followee_id, created_at) VALUES (?, ?, ?)').run(requesterId, targetId, nowIso());
+  db.prepare('DELETE FROM follow_requests WHERE requester_id = ? AND target_id = ?').run(requesterId, targetId);
+  notify({ userId: requesterId, actorId: targetId, kind: 'follow_accept' });
+}
+
 // Тоже перед /:username — иначе Express принял бы "me" за чьё-то имя.
 router.get('/me/blocks', requireAuth, (req, res) => {
   const rows = db.prepare(`
@@ -143,6 +284,60 @@ router.get('/me/blocks', requireAuth, (req, res) => {
  * тоже не спорит — второй сегмент другой, а имени «me» не существует
  * (логин от трёх символов).
  */
+/* ─ Кого почитать ───────────────────────────────────────────────────────
+ * Пять человек, на которых смотрящий ещё не подписан. Сначала — те, кого
+ * читают его подписки (чем больше их, тем выше; одно имя — для подписи
+ * «Читает Нина»), затем — самые читаемые, затем — кто писал недавно. Только
+ * те, кто хоть что-то написал: подсказка вести на пустой профиль не должна.
+ * Себя, заблокированную пару и заблокированных модератором — нет. Гостю — просто
+ * самые читаемые.
+ *
+ * Объявлен раньше `/:username`: иначе «suggestions» искался бы как логин.
+ * Полный проход по людям — честная цена на этом масштабе; на сотнях тысяч
+ * понадобилась бы отдельная таблица рекомендаций.
+ */
+const SUGGESTIONS_MAX = 5;
+
+router.get('/suggestions', (req, res) => {
+  const viewerId = req.user?.id ?? null;
+  const rows = db.prepare(`
+    SELECT u.id, u.username, u.display_name, u.bio, u.avatar_path, u.created_at,
+      (SELECT COUNT(*) FROM follows via
+         JOIN follows mine ON mine.followee_id = via.follower_id AND mine.follower_id = :viewerId
+       WHERE via.followee_id = u.id) AS mutual_count,
+      (SELECT mu.display_name FROM follows via2
+         JOIN follows mine2 ON mine2.followee_id = via2.follower_id AND mine2.follower_id = :viewerId
+         JOIN users mu ON mu.id = via2.follower_id
+       WHERE via2.followee_id = u.id
+       ORDER BY mine2.rowid DESC LIMIT 1) AS mutual_name,
+      (SELECT COUNT(*) FROM follows fc WHERE fc.followee_id = u.id) AS follower_count,
+      (SELECT MAX(lp.id) FROM posts lp WHERE lp.author_id = u.id) AS last_post
+    FROM users u
+    WHERE u.id IS NOT :viewerId
+      AND u.banned_at IS NULL
+      AND NOT EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = :viewerId AND f.followee_id = u.id)
+      AND EXISTS (SELECT 1 FROM posts wp WHERE wp.author_id = u.id)
+      AND ${blockPairSql('u.id')}
+    ORDER BY mutual_count DESC, follower_count DESC, last_post DESC
+    LIMIT :limit
+  `).all({ viewerId, limit: SUGGESTIONS_MAX });
+
+  res.json({
+    users: rows.map((r) => ({
+      id: r.id,
+      username: r.username,
+      displayName: r.display_name,
+      bio: r.bio ?? '',
+      avatarUrl: publicUrl('avatar', r.avatar_path),
+      createdAt: r.created_at,
+      followedByMe: false,
+      followerCount: r.follower_count,
+      mutualCount: r.mutual_count,
+      mutualName: r.mutual_name ?? null,
+    })),
+  });
+});
+
 router.get('/:username/archive', (req, res) => {
   const uname = String(req.params.username).toLowerCase();
   const user = db.prepare('SELECT id FROM users WHERE username = ?').get(uname);
@@ -153,7 +348,7 @@ router.get('/:username/archive', (req, res) => {
   const months = db.prepare(`
     SELECT substr(p.created_at, 1, 7) AS month, COUNT(*) AS count
     FROM posts p
-    WHERE p.author_id = :authorId AND ${blockPairSql('p.author_id')}
+    WHERE p.author_id = :authorId AND ${POST_VISIBLE_SQL} AND ${REPOST_VISIBLE_SQL}
     GROUP BY month
     ORDER BY month DESC
   `).all({ authorId: user.id, viewerId: req.user?.id ?? null });
@@ -176,7 +371,7 @@ router.get('/:username', (req, res) => {
   // пуста: «12 записей» над пустым списком выглядели бы как поломка.
   const { count } = db.prepare(`
     SELECT COUNT(*) AS count FROM posts p
-    WHERE p.author_id = :authorId AND ${blockPairSql('p.author_id')}
+    WHERE p.author_id = :authorId AND ${blockPairSql('p.author_id')} AND ${REPOST_VISIBLE_SQL}
   `).get({ authorId: user.id, viewerId });
 
   const followedByMe = req.user
@@ -190,7 +385,18 @@ router.get('/:username', (req, res) => {
     ? Boolean(db.prepare('SELECT 1 FROM blocks WHERE blocker_id = ? AND blocked_id = ?').get(user.id, req.user.id))
     : false;
 
+  // Закреплённая запись — наверху профиля; у заблокированной пары её не
+  // видно, как и остальной ленты.
+  const pinnedRow = user.pinned_post_id
+    ? db.prepare(`
+        SELECT ${POST_COLUMNS}
+        FROM posts p JOIN users u ON u.id = p.author_id
+        WHERE p.id = :id AND ${POST_VISIBLE_SQL}
+      `).get({ id: user.pinned_post_id, viewerId })
+    : null;
+
   res.json({
+    pinnedPost: pinnedRow ? serialize(pinnedRow) : null,
     user: {
       ...publicUser(user),
       postCount: count,
@@ -201,14 +407,59 @@ router.get('/:username', (req, res) => {
       // «Разблокировать», «он меня заблокировал» — плашка без кнопки.
       blockedByMe,
       blocksMe,
+      // Номер — только если владелец показывает его смотрящему (см. phoneBook.js).
+      phone: visiblePhone(user, viewerId),
+      // Закрытый профиль: записи — только одобренным подписчикам; заявка — ждёт ответа.
+      private: Boolean(user.private),
+      canSeePosts: canSeeAuthor(viewerId, user.id),
+      requestedByMe: viewerId != null
+        && Boolean(db.prepare('SELECT 1 FROM follow_requests WHERE requester_id = ? AND target_id = ?').get(viewerId, user.id)),
     },
   });
 });
 
+/* ─ Подписчики и подписки ───────────────────────────────────────────────
+ * Списки открыты, как и сам профиль: кто на кого подписан, видно любому,
+ * кто зашёл, — так в любой соцсети. Свежие подписки сверху, по 50, курсор —
+ * rowid строки подписки (порядок вставки: без него страницы ехали бы, пока
+ * кто-то подписывается). Люди, с кем смотрящий в блокировке, в списках не
+ * показываются; если в блокировке сам смотрящий и владелец профиля — списки
+ * пусты, как и его лента.
+ */
+const FOLLOW_PAGE = 50;
+
+function followList(req, res, side) {
+  const owner = db.prepare('SELECT id FROM users WHERE username = ?').get(String(req.params.username).toLowerCase());
+  if (!owner) return res.status(404).json({ error: 'Пользователь не найден' });
+  const viewerId = req.user?.id ?? null;
+  if (viewerId != null && isBlockedPair(viewerId, owner.id)) return res.json({ users: [], nextCursor: null });
+
+  const cursor = Number.parseInt(req.query.cursor, 10);
+  // followers: кто подписан на владельца; following: на кого подписан он.
+  const [match, other] = side === 'followers' ? ['f.followee_id', 'f.follower_id'] : ['f.follower_id', 'f.followee_id'];
+  const rows = db.prepare(`
+    SELECT f.rowid AS seq, u.id, u.username, u.display_name, u.bio, u.avatar_path, u.created_at,
+           EXISTS(SELECT 1 FROM follows mine WHERE mine.follower_id = :viewerId AND mine.followee_id = u.id) AS followed_by_me
+    FROM follows f JOIN users u ON u.id = ${other}
+    WHERE ${match} = :ownerId AND (:cursor IS NULL OR f.rowid < :cursor) AND ${blockPairSql('u.id')}
+    ORDER BY f.rowid DESC
+    LIMIT :limit
+  `).all({ ownerId: owner.id, viewerId, cursor: Number.isSafeInteger(cursor) && cursor > 0 ? cursor : null, limit: FOLLOW_PAGE + 1 });
+
+  const page = rows.slice(0, FOLLOW_PAGE);
+  res.json({
+    users: page.map((r) => ({ ...publicUser(r), followedByMe: Boolean(r.followed_by_me) })),
+    nextCursor: rows.length > FOLLOW_PAGE ? page.at(-1).seq : null,
+  });
+}
+
+router.get('/:username/followers', (req, res) => followList(req, res, 'followers'));
+router.get('/:username/following', (req, res) => followList(req, res, 'following'));
+
 router.put('/:username/follow', requireAuth, (req, res, next) => {
   try {
     const uname = String(req.params.username).toLowerCase();
-    const target = db.prepare('SELECT id FROM users WHERE username = ?').get(uname);
+    const target = db.prepare('SELECT id, private FROM users WHERE username = ?').get(uname);
     if (!target) return res.status(404).json({ error: 'Пользователь не найден' });
     if (target.id === req.user.id) return res.status(400).json({ error: 'Нельзя подписаться на себя' });
 
@@ -216,6 +467,16 @@ router.put('/:username/follow', requireAuth, (req, res, next) => {
     // заблокировали, ни на того, кто заблокировал вас.
     if (isBlockedPair(req.user.id, target.id)) {
       return res.status(400).json({ error: BLOCKED_PAIR_MESSAGE });
+    }
+
+    // Закрытый профиль: не подписка, а заявка — до ответа владельца. Уже
+    // одобренный подписчик остаётся подписчиком.
+    const already = db.prepare('SELECT 1 FROM follows WHERE follower_id = ? AND followee_id = ?').get(req.user.id, target.id);
+    if (target.private && !already) {
+      db.prepare('INSERT OR IGNORE INTO follow_requests (requester_id, target_id, created_at) VALUES (?, ?, ?)')
+        .run(req.user.id, target.id, nowIso());
+      notify({ userId: target.id, actorId: req.user.id, kind: 'follow_request' });
+      return res.json({ followedByMe: false, requested: true, followerCount: followerCount(target.id) });
     }
 
     // Idempotent: subscribing twice is not an error, the row is simply already there.
@@ -239,10 +500,13 @@ router.delete('/:username/follow', requireAuth, (req, res, next) => {
     if (!target) return res.status(404).json({ error: 'Пользователь не найден' });
 
     db.prepare('DELETE FROM follows WHERE follower_id = ? AND followee_id = ?').run(req.user.id, target.id);
+    // Та же кнопка отзывает и заявку.
+    db.prepare('DELETE FROM follow_requests WHERE requester_id = ? AND target_id = ?').run(req.user.id, target.id);
 
     dropNotification({ userId: target.id, actorId: req.user.id, kind: 'follow' });
+    dropNotification({ userId: target.id, actorId: req.user.id, kind: 'follow_request' });
 
-    res.json({ followedByMe: false, followerCount: followerCount(target.id) });
+    res.json({ followedByMe: false, requested: false, followerCount: followerCount(target.id) });
   } catch (err) {
     next(err);
   }
@@ -275,6 +539,11 @@ router.put('/:username/block', requireAuth, (req, res, next) => {
         DELETE FROM follows
         WHERE (follower_id = :me AND followee_id = :other)
            OR (follower_id = :other AND followee_id = :me)
+      `).run({ me, other: target.id });
+      db.prepare(`
+        DELETE FROM follow_requests
+        WHERE (requester_id = :me AND target_id = :other)
+           OR (requester_id = :other AND target_id = :me)
       `).run({ me, other: target.id });
 
       // Непрочитанные события чистятся в обе стороны. Свои — потому что

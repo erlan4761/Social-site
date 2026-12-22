@@ -1,10 +1,15 @@
-import { type AttachmentInput, type ChatSummary, type ForwardRef, type PollInput } from '../../api';
+import { type AttachmentInput, type ChatSummary, type PollInput } from '../../api';
+import type { SendExtra } from './dm';
 import { type DbUser, type DbChat, NO_EXTRAS, type DbChatMessage, db, id, tick, fail } from '../store';
 import { byId, byName, requireMe, blockedPair, hidden } from '../model/people';
-import { attachmentFrom, assertEditable, setReaction, findHits, setTyping, clearTyping, isTyping, forwardSource, readSticker, CHAT_PAGE, BODY_MAX } from '../model/messages';
-import { pinnedOf, setPin, pinPreview } from '../model/folders';
-import { prefFields, dropPrefs, notify, saveMentions, unreadMentions, markNotificationsRead } from '../model/notifications';
-import { membersOf, memberRow, visibleChatMessages, toChatMessage, requireChatMessage, toChat, othersReadUpTo, chatUnread, requireChat, MEMBERS_MAX, checkTitle } from '../model/chats';
+import { attachmentFrom, assertEditable, setReaction, findHits, setTyping, clearTyping, isTyping, forwardSource, readSticker, CHAT_PAGE, BODY_MAX, checkAlbum } from '../model/messages';
+import { addPin, removePin, pinsPayload } from '../model/folders';
+import { prefFields, dropPrefs, notify, saveMentions, unreadMentions, unreadMentionIds, markNotificationsRead } from '../model/notifications';
+import { clearDraft, draftOf } from '../model/drafts';
+import { expiryFor } from '../model/autoDelete';
+import { membersOf, memberRow, visibleChatMessages, toChatMessage, requireChatMessage, toChat, othersReadUpTo, chatUnread, requireChat, MEMBERS_MAX, checkTitle, newInvite, isAdmin, outranks, postBlock, roleOf } from '../model/chats';
+import { SLOW_MODE_OPTIONS } from '../../api';
+import { person as personOf } from '../model/people';
 import { pollOf, readPoll, addPoll } from '../model/polls';
 
 /** Методы витрины: групповые чаты. */
@@ -23,13 +28,16 @@ export const chatsApi = {
         // Последнее сообщение — последнее **видимое**: реплика заблокированного
         // не показывается даже в превью.
         const last = visibleChatMessages(c.id).at(-1) ?? null;
+        // Состава в строке списка нет — как на сервере: он приходит с чатом.
+        const { members: _members, ...chat } = toChat(c);
         return {
-          ...toChat(c),
+          ...chat,
           unread: chatUnread(c.id, u.id),
           mentions: unreadMentions(c.id, u.id),
           lastMessage: last ? toChatMessage(last) : null,
           readUpTo: othersReadUpTo(c.id, u.id),
-          ...prefFields(u.id, 'chat', c.id),
+          ...prefFields(u.id, 'chat', c.id, last?.createdAt ?? null),
+          draft: draftOf(u.id, 'chat', c.id),
         };
       })
       // Чат без сообщений встаёт по своему созданию, иначе только что
@@ -80,8 +88,35 @@ export const chatsApi = {
 
   renameChat: (chatId: number, title: string) => {
     const { u, chat } = requireChat(chatId);
-    if (chat.ownerId !== u.id) fail(403, 'Переименовать чат может только владелец');
+    if (!isAdmin(chat, u.id)) fail(403, 'Менять группу могут владелец и администраторы');
     chat.title = checkTitle(title);
+    return tick({ chat: toChat(chat) });
+  },
+
+  updateChat: (chatId: number, patch: { slowMode?: number; adminsOnly?: boolean; autoDelete?: number }) => {
+    const { u, chat } = requireChat(chatId);
+    if (!isAdmin(chat, u.id)) fail(403, 'Менять группу могут владелец и администраторы');
+    if (patch.slowMode === undefined && patch.adminsOnly === undefined && patch.autoDelete === undefined) fail(400, 'Нечего менять');
+    if (patch.autoDelete !== undefined) {
+      if (![0, 86_400, 604_800, 2_592_000].includes(patch.autoDelete)) fail(400, 'Автоудаление — выключено, сутки, неделя или месяц');
+      chat.autoDelete = patch.autoDelete;
+    }
+    if (patch.slowMode !== undefined) {
+      if (!(SLOW_MODE_OPTIONS as readonly number[]).includes(patch.slowMode)) fail(400, `Медленный режим — одно из: ${SLOW_MODE_OPTIONS.join(', ')} секунд`);
+      chat.slowMode = patch.slowMode;
+    }
+    if (patch.adminsOnly !== undefined) chat.adminsOnly = patch.adminsOnly;
+    return tick({ chat: toChat(chat) });
+  },
+
+  setChatAdmin: (chatId: number, username: string, admin: boolean) => {
+    const { u, chat } = requireChat(chatId);
+    if (chat.ownerId !== u.id) fail(403, 'Назначать администраторов может только владелец');
+    const target = byName(username);
+    const role = target ? roleOf(chat, target.id) : null;
+    if (!role) fail(404, 'Участник не найден');
+    if (role === 'owner') fail(400, 'Владелец и так главный');
+    memberRow(chat.id, target!.id)!.role = admin ? 'admin' : 'member';
     return tick({ chat: toChat(chat) });
   },
 
@@ -113,12 +148,17 @@ export const chatsApi = {
       typing: membersOf(chat.id)
         .filter((m) => m.userId !== u.id && !hidden(m.userId) && isTyping(`chat:${chat.id}`, m.userId))
         .map((m) => ({ id: m.userId, displayName: byId(m.userId)!.displayName })),
-      pinned: pinPreview('chat', chat.id, visibleChatMessages(chat.id)),
+      ...pinsPayload('chat', chat.id, visibleChatMessages(chat.id)),
+      ...(cursor == null ? { unreadMentions: unreadMentionIds(chat.id, u.id) } : {}),
     });
   },
 
-  sendChatMessage: (chatId: number, text: string, replyTo?: number | null, forward?: ForwardRef, file?: AttachmentInput, sticker?: string) => {
+  sendChatMessage: (chatId: number, text: string, replyTo?: number | null, extra: SendExtra = {}) => {
+    const { forward, file, sticker, fwdAlbum } = extra;
     const { u, chat } = requireChat(chatId);
+    const album = file?.album ?? fwdAlbum;
+    const continuing = Boolean(album) && db.chatMessages.some((x) => x.albumId === album && x.authorId === u.id && x.chatId === chat.id);
+    postBlock(chat, u.id, continuing);
     const src = forward ? forwardSource(forward, u) : null;
     const body = src ? src.body : text.trim();
     const attachment = src ? src.attachment : file ? attachmentFrom(file) : null;
@@ -129,13 +169,16 @@ export const chatsApi = {
       fail(400, 'Сообщение, на которое вы отвечаете, не найдено');
     }
 
+    const albumId = checkAlbum(album, attachment,
+      db.chatMessages.filter((x) => x.albumId && x.albumId === album).map((x) => ({ mine: x.authorId === u.id && x.chatId === chat.id })));
     const m: DbChatMessage = {
-      id: id(), chatId: chat.id, authorId: u.id, body, createdAt: new Date().toISOString(),
+      id: id(), chatId: chat.id, authorId: u.id, body, createdAt: new Date().toISOString(), albumId, expiresAt: expiryFor('chat', chat.id),
       replyToId: src ? null : replyTo ?? null, editedAt: null, fwdUserId: src?.fwdUserId ?? null, fwdChannelId: src?.fwdChannelId ?? null, attachment,
       sticker: stick,
     };
     db.chatMessages.push(m);
     clearTyping(`chat:${chat.id}`, u.id);
+    if (!stick && !src) clearDraft(u.id, 'chat', chat.id);
 
     for (const member of membersOf(chat.id)) {
       notify({ userId: member.userId, actorId: u.id, kind: 'chat_message', chatId: chat.id });
@@ -146,7 +189,7 @@ export const chatsApi = {
   },
 
   sendChatAttachment: (chatId: number, input: AttachmentInput) =>
-    chatsApi.sendChatMessage(chatId, input.body ?? '', input.replyTo ?? null, undefined, input),
+    chatsApi.sendChatMessage(chatId, input.body ?? '', input.replyTo ?? null, { file: input }),
 
   editChatMessage: (chatId: number, messageId: number, text: string) => {
     const { u, chat } = requireChat(chatId);
@@ -168,10 +211,10 @@ export const chatsApi = {
   deleteChatMessage: (chatId: number, messageId: number) => {
     const { u, chat } = requireChat(chatId);
     const m = requireChatMessage(chat.id, messageId);
-    // Своё — автор, любое — владелец чата, как админ группы.
-    if (m.authorId !== u.id && chat.ownerId !== u.id) fail(403, 'Удалить можно только своё сообщение');
+    // Своё — автор; владелец — любое, администратор — сообщения участников.
+    if (m.authorId !== u.id && !outranks(chat, u.id, m.authorId)) fail(403, 'Удалить можно своё сообщение, а администратору — сообщения участников');
     db.chatMessages = db.chatMessages.filter((x) => x.id !== m.id);
-    if (pinnedOf('chat', chat.id)?.messageId === m.id) setPin('chat', chat.id, null);
+    removePin('chat', chat.id, m.id);
     db.chatReactions = db.chatReactions.filter((r) => r.messageId !== m.id);
     db.chatMentions = db.chatMentions.filter((x) => x.messageId !== m.id);
     db.notifications = db.notifications.filter((n) => n.messageId !== m.id);
@@ -221,6 +264,47 @@ export const chatsApi = {
     return tick({ chat: toChat(chat) });
   },
 
+  createInvite: (chatId: number) => {
+    const { u, chat } = requireChat(chatId);
+    if (!isAdmin(chat, u.id)) fail(403, 'Ссылкой-приглашением управляют владелец и администраторы');
+    chat.invite = newInvite();
+    return tick({ invite: chat.invite });
+  },
+
+  revokeInvite: (chatId: number) => {
+    const { u, chat } = requireChat(chatId);
+    if (!isAdmin(chat, u.id)) fail(403, 'Ссылкой-приглашением управляют владелец и администраторы');
+    chat.invite = null;
+    return tick({ invite: null });
+  },
+
+  invitePreview: (token: string) => {
+    const u = requireMe()!;
+    const chat = db.chats.find((c) => c.invite && c.invite === token);
+    if (!chat) fail(404, 'Ссылка недействительна: её отключили или сменили');
+    const members = membersOf(chat!.id);
+    return tick({
+      chat: {
+        id: chat!.id, title: chat!.title, memberCount: members.length,
+        members: members.slice(0, 5).map((m) => personOf(byId(m.userId)!)),
+      },
+      member: members.some((m) => m.userId === u.id),
+    });
+  },
+
+  joinByInvite: (token: string) => {
+    const u = requireMe()!;
+    const chat = db.chats.find((c) => c.invite && c.invite === token);
+    if (!chat) fail(404, 'Ссылка недействительна: её отключили или сменили');
+    if (memberRow(chat!.id, u.id)) return tick({ chat: toChat(chat!) });
+    if (blockedPair(u.id, chat!.ownerId)) fail(403, 'Вступить в этот чат нельзя');
+    if (membersOf(chat!.id).length >= MEMBERS_MAX) fail(400, `В чате не больше ${MEMBERS_MAX} участников`);
+    // Как на сервере: пришедший по ссылке начинает с «сейчас».
+    const top = Math.max(0, ...db.chatMessages.filter((m) => m.chatId === chat!.id).map((m) => m.id));
+    db.chatMembers.push({ chatId: chat!.id, userId: u.id, joinedAt: new Date().toISOString(), lastReadId: top });
+    return tick({ chat: toChat(chat!) });
+  },
+
   removeChatMember: (chatId: number, username: string) => {
     const { u, chat } = requireChat(chatId);
     const person = byName(username);
@@ -229,7 +313,7 @@ export const chatsApi = {
     if (!person || !row) fail(404, 'Участник не найден');
 
     const leaving = person!.id === u.id;
-    if (!leaving && chat.ownerId !== u.id) fail(403, 'Удалять участников может только владелец');
+    if (!leaving && !outranks(chat, u.id, person!.id)) fail(403, 'Удалять участников могут владелец, а администраторы — только обычных участников');
 
     db.chatMembers = db.chatMembers.filter((m) => !(m.chatId === chat.id && m.userId === person!.id));
     dropPrefs('chat', chat.id, person!.id);
@@ -243,9 +327,11 @@ export const chatsApi = {
       db.chatMessages = db.chatMessages.filter((m) => m.chatId !== chat.id);
       db.notifications = db.notifications.filter((n) => n.chatId !== chat.id);
     } else if (chat.ownerId === person!.id) {
-      // Чат без владельца невозможно ни переименовать, ни распустить —
-      // владение переходит участнику с самым ранним joined_at.
-      chat.ownerId = rest[0].userId;
+      // Чат без владельца невозможно ни настроить, ни распустить — владение
+      // переходит старейшему администратору, а без них — старейшему участнику.
+      const heir = rest.find((m) => m.role === 'admin') ?? rest[0];
+      chat.ownerId = heir.userId;
+      heir.role = 'member';
     }
 
     return leaving ? tick({ ok: true as const, left: true }) : tick({ ok: true as const });
@@ -256,23 +342,72 @@ export const chatsApi = {
     return tick({ results: findHits(q, visibleChatMessages(chat.id), (m) => m.authorId) });
   },
 
-  pinChatMessage: (chatId: number, messageId: number) => {
+  /**
+   * Предпросмотр: сервера у витрины нет, чужие страницы она не скачивает.
+   * Заготовлена карточка для одной ссылки — репозитория проекта, чтобы было
+   * видно, как карточка выглядит; остальные ссылки остаются просто ссылками.
+   */
+  linkPreview: (url: string) =>
+    tick({
+      preview: url.replace(/\/$/, '') === 'https://github.com/erlan4761/Social-site'
+        ? {
+            url: 'https://github.com/erlan4761/Social-site',
+            title: 'erlan4761/Social-site',
+            description: 'Duet — социальная сеть и мессенджер: React, Express и SQLite без внешних сервисов.',
+            siteName: 'GitHub',
+            image: null,
+          }
+        : null,
+    }),
+
+  // Звонки браузеры ведут напрямую, а сводит их сервер — у витрины его нет.
+  callConfig: (): Promise<{ iceServers: RTCIceServer[] }> => fail(400, 'В витрине звонков нет: браузеры соединяет сервер, а у витрины его нет'),
+  startCall: (_to: string, _video: boolean, _sdp: RTCSessionDescriptionInit): Promise<{ call: { id: string; video: boolean } }> =>
+    fail(400, 'В витрине звонков нет: браузеры соединяет сервер, а у витрины его нет'),
+  answerCall: (_id: string, _sdp: RTCSessionDescriptionInit): Promise<{ ok: true }> => fail(400, 'В витрине звонков нет'),
+  sendIce: (_id: string, _candidate: RTCIceCandidateInit): Promise<{ ok: true }> => fail(400, 'В витрине звонков нет'),
+  endCall: (_id: string): Promise<{ ok: true; reason: string }> => fail(400, 'В витрине звонков нет'),
+
+  chatReactions: (chatId: number, messageId: number) => {
     const { u, chat } = requireChat(chatId);
-    if (chat.ownerId !== u.id) fail(403, 'Закреплять сообщения может только владелец чата');
     const m = requireChatMessage(chat.id, messageId);
-    setPin('chat', chat.id, m.id);
-    return tick({ pinned: pinPreview('chat', chat.id, visibleChatMessages(chat.id)) });
+    const list = db.chatReactions
+      .filter((r) => r.messageId === m.id && !blockedPair(u.id, r.userId))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    return tick({ reactions: list.map((r) => ({ emoji: r.emoji, at: r.createdAt, user: personOf(byId(r.userId)!) })) });
   },
 
-  unpinChatMessage: (chatId: number) => {
+  chatReaders: (chatId: number, messageId: number) => {
     const { u, chat } = requireChat(chatId);
-    if (chat.ownerId !== u.id) fail(403, 'Откреплять сообщения может только владелец чата');
-    setPin('chat', chat.id, null);
-    return tick({ ok: true as const });
+    const m = requireChatMessage(chat.id, messageId);
+    if (m.authorId !== u.id) fail(403, 'Кто прочитал, видно только автору сообщения');
+    const others = membersOf(chat.id)
+      .filter((x) => x.userId !== u.id && !blockedPair(u.id, x.userId))
+      .map((x) => ({ row: x, who: byId(x.userId)! }))
+      .sort((a, b) => a.who.displayName.localeCompare(b.who.displayName));
+    return tick({
+      read: others.filter((x) => x.row.lastReadId >= m.id).map((x) => personOf(x.who)),
+      unread: others.filter((x) => x.row.lastReadId < m.id).map((x) => personOf(x.who)),
+    });
+  },
+
+  pinChatMessage: (chatId: number, messageId: number) => {
+    const { u, chat } = requireChat(chatId);
+    if (!isAdmin(chat, u.id)) fail(403, 'Закреплять сообщения могут владелец и администраторы');
+    const m = requireChatMessage(chat.id, messageId);
+    addPin('chat', chat.id, m.id);
+    return tick(pinsPayload('chat', chat.id, visibleChatMessages(chat.id)));
+  },
+
+  unpinChatMessage: (chatId: number, id?: number) => {
+    const { u, chat } = requireChat(chatId);
+    if (!isAdmin(chat, u.id)) fail(403, 'Откреплять сообщения могут владелец и администраторы');
+    removePin('chat', chat.id, id ?? null);
+    return tick(pinsPayload('chat', chat.id, visibleChatMessages(chat.id)));
   },
 
   sendChatSticker: (chatId: number, sticker: string) =>
-    chatsApi.sendChatMessage(chatId, '', null, undefined, undefined, sticker),
+    chatsApi.sendChatMessage(chatId, '', null, { sticker }),
 
   // ─ Опросы ──────────────────────────────────────────────────────────────
 

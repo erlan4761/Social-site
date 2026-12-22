@@ -18,6 +18,8 @@ import { router as notificationRoutes, badgesRouter } from './routes/notificatio
 import { router as reportRoutes } from './routes/reports.js';
 import { router as searchRoutes } from './routes/search.js';
 import { router as bookmarkRoutes } from './routes/bookmarks.js';
+import { router as tagRoutes } from './routes/tags.js';
+import { router as scheduledPostRoutes } from './routes/scheduledPosts.js';
 import { router as attachmentRoutes } from './routes/attachments.js';
 import { router as channelRoutes } from './routes/channels.js';
 import { router as prefRoutes } from './routes/prefs.js';
@@ -26,8 +28,15 @@ import { router as accountRoutes } from './routes/account.js';
 import { router as pollRoutes } from './routes/polls.js';
 import { router as scheduledRoutes } from './routes/scheduled.js';
 import { router as pushRoutes } from './routes/push.js';
+import { router as phoneRoutes } from './routes/phone.js';
+import { router as qrLoginRoutes } from './routes/qrLogin.js';
 import { startScheduler } from './scheduled.js';
 import { dropDeadStreams, nudge, openStream } from './live.js';
+import { router as draftRoutes } from './routes/drafts.js';
+import { router as linkPreviewRoutes } from './routes/linkPreview.js';
+import { router as callRoutes } from './routes/calls.js';
+import { router as moderationRoutes } from './routes/moderation.js';
+import { router as readAllRoutes } from './routes/readAll.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 3001;
@@ -66,6 +75,22 @@ app.use('/api/auth/reset-password', rateLimit({ windowMs: 15 * 60_000, max: rela
 // вход, и перебирать его через открытый чужой сеанс нельзя давать быстрее.
 const passwordCheckLimit = rateLimit({ windowMs: 15 * 60_000, max: relaxed ? 10_000 : 20 });
 app.put('/api/account/password', passwordCheckLimit);
+app.put('/api/account/session-ttl', rateLimit({ windowMs: 15 * 60_000, max: relaxed ? 10_000 : 30 }));
+// Код из приложения — шесть цифр: без потолка их перебирали бы.
+app.post('/api/account/2fa/*splat', passwordCheckLimit);
+app.post('/api/auth/2fa', rateLimit({ windowMs: 15 * 60_000, max: relaxed ? 10_000 : 20 }));
+app.delete('/api/account/password', passwordCheckLimit);
+app.use('/api/auth/phone/password', passwordCheckLimit);
+// Каждое SMS стоит денег: коды с одного адреса — не чаще десяти за четверть
+// часа (поверх потолка на сам номер в phone.js), попытки ввести код — 30.
+// Вход по QR: коды на компьютере — не чаще, чем нужно человеку; подтверждение
+// по коду — с потолком, чтобы 8 знаков нельзя было перебрать.
+app.post('/api/auth/qr', rateLimit({ windowMs: 15 * 60_000, max: relaxed ? 10_000 : 20 }));
+app.post('/api/auth/qr/approve', rateLimit({ windowMs: 15 * 60_000, max: relaxed ? 10_000 : 20 }));
+
+const smsLimit = rateLimit({ windowMs: 15 * 60_000, max: relaxed ? 10_000 : 10 });
+for (const path of ['/api/auth/phone/start', '/api/account/phone/start', '/api/account/delete-code']) app.use(path, smsLimit);
+app.use('/api/auth/phone/verify', rateLimit({ windowMs: 15 * 60_000, max: relaxed ? 10_000 : 30 }));
 app.delete('/api/account', passwordCheckLimit);
 
 // Писать может кто угодно кому угодно, поэтому отправку приходится ограничивать:
@@ -75,6 +100,8 @@ app.post('/api/messages/*splat', rateLimit({ windowMs: 60_000, max: relaxed ? 10
 // Создание чата — отдельный, куда более редкий жест, чем сообщение в нём:
 // десяток новых чатов в час покрывает любое живое использование, а без этого
 // лимита один запрос порождал бы уведомления сразу двадцати людям.
+// Вступление по ссылке: коды не угадать, но и перебирать их незачем давать.
+app.use('/api/chats/join', rateLimit({ windowMs: 15 * 60_000, max: relaxed ? 10_000 : 60 }));
 app.post('/api/chats', rateLimit({ windowMs: 60 * 60_000, max: relaxed ? 10_000 : 10 }));
 // Всё остальное, что пишет в чат (сообщения, добавление участников), — по той
 // же мерке, что и ЛС.
@@ -101,6 +128,30 @@ app.use('/api/reports', rateLimit({ windowMs: 60 * 60_000, max: relaxed ? 10_000
 // Один счётчик на блокировку и разблокировку: осмысленных сценариев, где
 // человек щёлкает этой парой чаще тридцати раз в час, нет, а перебор имён
 // через ответы 404/400 такой лимит закрывает.
+// Поиск по номерам считает номера, а не запросы: пятьдесят номеров за раз —
+// это пятьдесят попыток угадать, чей это телефон.
+app.post('/api/users/by-phone', rateLimit({
+  windowMs: 60 * 60_000,
+  max: relaxed ? 10_000 : 200,
+  cost: (req) => (Array.isArray(req.body?.phones) ? Math.max(1, req.body.phones.length) : 1),
+}));
+
+// Предпросмотр ходит по чужим сайтам — не чаще, чем нужно читающему глазами.
+app.get('/api/link-preview', rateLimit({ windowMs: 60_000, max: relaxed ? 10_000 : 60 }));
+app.get('/api/link-preview/image', rateLimit({ windowMs: 60_000, max: relaxed ? 10_000 : 120 }));
+
+// Смена логина — не чаще пяти раз в час с адреса: каждая бронирует старый
+// логин на две недели, и без потолка можно было бы заблокировать чужие имена.
+app.put('/api/account/username', rateLimit({ windowMs: 60 * 60_000, max: relaxed ? 10_000 : 5 }));
+
+// Звонки: кандидатов на соединение — десятки за звонок, начать звонок —
+// заметно реже (иначе это способ «звонить» кому-то без остановки).
+app.post('/api/calls', rateLimit({ windowMs: 60_000, max: relaxed ? 10_000 : 10 }));
+app.post('/api/calls/*splat', rateLimit({ windowMs: 60_000, max: relaxed ? 10_000 : 400 }));
+
+// Выгрузка данных тяжёлая: пять раз в час с адреса хватит любому.
+app.get('/api/account/export', rateLimit({ windowMs: 60 * 60_000, max: relaxed ? 10_000 : 5 }));
+
 const blockLimit = rateLimit({ windowMs: 60 * 60_000, max: relaxed ? 10_000 : 30 });
 app.put('/api/users/:username/block', blockLimit);
 app.delete('/api/users/:username/block', blockLimit);
@@ -115,7 +166,7 @@ app.post('/api/channels/*splat', rateLimit({ windowMs: 60_000, max: relaxed ? 10
 // три секунды, прочтение — на каждое новое сообщение, — но скрипт, который
 // правит или реагирует без остановки, в него упрётся.
 const conversationLimit = rateLimit({ windowMs: 60_000, max: relaxed ? 10_000 : 120 });
-for (const path of ['/api/messages/*splat', '/api/chats/*splat', '/api/channels/*splat', '/api/prefs/*splat', '/api/folders/*splat', '/api/account/*splat', '/api/polls/*splat', '/api/scheduled/*splat', '/api/push/*splat']) {
+for (const path of ['/api/messages/*splat', '/api/chats/*splat', '/api/channels/*splat', '/api/prefs/*splat', '/api/folders/*splat', '/api/account/*splat', '/api/polls/*splat', '/api/scheduled/*splat', '/api/push/*splat', '/api/drafts/*splat']) {
   app.put(path, conversationLimit);
   app.patch(path, conversationLimit);
   app.delete(path, conversationLimit);
@@ -130,7 +181,8 @@ app.use('/api/messages', nudge('dm'));
 app.use('/api/chats', nudge('chat'));
 app.use('/api/channels', nudge('channel'));
 app.use('/api/polls', nudge('poll'));
-for (const path of ['/api/prefs', '/api/folders', '/api/notifications']) app.use(path, nudge('self'));
+// Черновик тоже: другие устройства обновят список и покажут «Черновик: …».
+for (const path of ['/api/prefs', '/api/folders', '/api/notifications', '/api/drafts']) app.use(path, nudge('self'));
 // Сеанс закрыт — его поток тоже: выход, смена пароля, «завершить сеанс», удаление.
 for (const path of ['/api/auth/logout', '/api/auth/reset-password', '/api/account']) {
   app.use(path, (req, res, next) => {
@@ -139,8 +191,12 @@ for (const path of ['/api/auth/logout', '/api/auth/reset-password', '/api/accoun
   });
 }
 
+app.use('/api/auth/phone', phoneRoutes);
+app.use('/api/auth/qr', qrLoginRoutes);
 app.use('/api/auth', authRoutes);
 app.use('/api/users', userRoutes);
+// Раньше /api/posts: «scheduled» — не id записи.
+app.use('/api/posts/scheduled', scheduledPostRoutes);
 app.use('/api/posts', postRoutes);
 app.use('/api/comments', commentRoutes);
 app.use('/api/messages', messageRoutes);
@@ -150,6 +206,7 @@ app.use('/api/badges', badgesRouter);
 app.use('/api/reports', reportRoutes);
 app.use('/api/search', searchRoutes);
 app.use('/api/bookmarks', bookmarkRoutes);
+app.use('/api/tags', tagRoutes);
 app.use('/api/attachments', attachmentRoutes);
 app.use('/api/channels', channelRoutes);
 app.use('/api/prefs', prefRoutes);
@@ -158,6 +215,11 @@ app.use('/api/account', accountRoutes);
 app.use('/api/polls', pollRoutes);
 app.use('/api/scheduled', scheduledRoutes);
 app.use('/api/push', pushRoutes);
+app.use('/api/drafts', draftRoutes);
+app.use('/api/link-preview', linkPreviewRoutes);
+app.use('/api/calls', callRoutes);
+app.use('/api/moderation', moderationRoutes);
+app.use('/api/read-all', readAllRoutes);
 
 app.use('/api', (_req, res) => res.status(404).json({ error: 'Нет такого эндпоинта' }));
 
@@ -175,6 +237,7 @@ app.use((err, _req, res, _next) => {
     const messages = {
       LIMIT_FILE_SIZE: 'Файл слишком большой',
       LIMIT_UNEXPECTED_FILE: 'Лишнее поле файла в запросе',
+      LIMIT_FILE_COUNT: 'Слишком много файлов — в записи не больше десяти',
     };
     return res.status(400).json({ error: messages[err.code] ?? 'Не удалось загрузить файл' });
   }

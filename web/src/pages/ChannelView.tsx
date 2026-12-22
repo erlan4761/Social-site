@@ -1,15 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import { Link, useNavigate, useOutletContext, useParams } from 'react-router-dom';
+import { Link, useNavigate, useOutletContext, useParams, useSearchParams } from 'react-router-dom';
 import { api, ApiError, type AttachmentInput, type Channel, type ChannelPost, type PinnedPreview } from '../api';
 import {
-  Composer, ConversationSearch, MessageList, PaneHead, PinnedBar, editable, mergeLatest, previewText, revealOlder,
+  Composer, ConversationSearch, MessageList, PaneNotice, useNotice, SelectionBar, messagesCount, plainText, useSelection, PaneHead, PinnedBar, editable, mergeLatest, previewText, revealOlder,
   type BubbleItem, type ComposerMode, type MessageAction,
 } from '../components/Chat';
-import { ForwardDialog } from '../components/ForwardDialog';
+import { ForwardDialog, forwardingOf, type Forwarding } from '../components/ForwardDialog';
+import { ThemePicker } from '../components/chat/ThemePicker';
+import { useChatTheme } from '../chatThemes';
 import { ScheduledBar } from '../components/Scheduled';
 import { PollDialog } from '../components/PollDialog';
 import { Icon } from '../components/Icon';
+import { ShareLink, siteUrl } from '../components/ShareLink';
+import { AutoDeleteNote, AutoDeleteSelect } from '../components/chat/AutoDelete';
 import { plural } from '../time';
 import { ChannelAvatar } from '../components/messenger/ListRows';
 import { pollEvery, useLive, useLiveConnected } from '../live';
@@ -41,9 +45,13 @@ function ChannelPane({ handle }: { handle: string }) {
   const [error, setError] = useState<string | null>(null);
   const [gone, setGone] = useState<string | null>(null);
   const [mode, setMode] = useState<ComposerMode>(null);
-  const [forwarding, setForwarding] = useState<ChannelPost | null>(null);
+  const [forwarding, setForwarding] = useState<Forwarding | null>(null);
+  const [themeOpen, setThemeOpen] = useState(false);
+  const [theme, setTheme] = useChatTheme('channel', (channel?.subscribed || channel?.iAmOwner ? handle : null));
+  const [notice, notify] = useNotice();
+  const selection = useSelection(posts.map((p) => p.id));
   const [pollOpen, setPollOpen] = useState(false);
-  const [pinned, setPinned] = useState<PinnedPreview | null>(null);
+  const [pins, setPins] = useState<PinnedPreview[]>([]);
   const [searchOpen, setSearchOpen] = useState(false);
   const [jump, setJump] = useState<{ id: number; seq: number } | null>(null);
   const [infoOpen, setInfoOpen] = useState(false);
@@ -68,7 +76,7 @@ function ChannelPane({ handle }: { handle: string }) {
       .then((res) => {
         if (cancelled) return;
         setChannel(res.channel);
-        setPinned(res.pinned);
+        setPins(res.pins);
         setPosts(res.posts);
         setCursor(res.nextCursor);
         markRead(res.channel);
@@ -101,7 +109,7 @@ function ChannelPane({ handle }: { handle: string }) {
         .then((res) => {
           if (cancelled) return;
           setChannel(res.channel);
-          setPinned(res.pinned);
+          setPins(res.pins);
           if (edits.current !== startedAt) return;
           setPosts((prev) => {
             const newest = prev.at(-1)?.id ?? 0;
@@ -144,18 +152,27 @@ function ChannelPane({ handle }: { handle: string }) {
       setPosts(res.list);
       setCursor(res.cursor);
       if (res.found) setJump({ id, seq: Date.now() });
+      else setError('Публикация не найдена — возможно, её удалили');
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Не удалось найти публикацию');
     }
   }
 
+  // `?m=` — открыть канал сразу на публикации: так ведёт ссылка на неё.
+  const [params, setParams] = useSearchParams();
+  const wanted = Number.parseInt(params.get('m') ?? '', 10);
+  useEffect(() => {
+    if (loading || !Number.isSafeInteger(wanted)) return;
+    setParams({}, { replace: true });
+    void reveal(wanted);
+    // reveal читает текущую ленту — эффект нужен ровно раз, когда она загрузилась.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loading, wanted]);
+
+  /** Закрепить или открепить — ответ сервера приносит весь список закреплённых. */
   async function togglePin(id: number) {
-    if (pinned?.id === id) {
-      await api.unpinPost(handle);
-      setPinned(null);
-    } else {
-      setPinned((await api.pinPost(handle, id)).pinned);
-    }
+    const res = pins.some((x) => x.id === id) ? await api.unpinPost(handle, id) : await api.pinPost(handle, id);
+    setPins(res.pins);
   }
 
   function put(updated: ChannelPost) {
@@ -193,6 +210,26 @@ function ChannelPane({ handle }: { handle: string }) {
     }
   }
 
+  /** Удалить выбранные публикации — по одному запросу; не удалилось — остаётся. */
+  async function deleteMany(ids: number[]) {
+    if (!window.confirm(`Удалить ${messagesCount(ids.length)}? Исчезнет у всех подписчиков вместе с комментариями.`)) return false;
+    setError(null);
+    const done: number[] = [];
+    try {
+      for (const id of ids) {
+        await api.deleteChannelPost(handle, id);
+        done.push(id);
+      }
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Не удалось удалить');
+    }
+    edits.current += 1;
+    setPosts((prev) => prev.filter((p) => !done.includes(p.id)));
+    if (mode && done.includes(mode.id)) setMode(null);
+    refreshList();
+    return done.length === ids.length;
+  }
+
   async function act(action: MessageAction, item: BubbleItem) {
     const post = posts.find((p) => p.id === item.id);
     if (!post) return;
@@ -203,10 +240,14 @@ function ChannelPane({ handle }: { handle: string }) {
           setMode({ kind: 'edit', id: post.id, body: post.body });
           break;
         case 'copy':
-          await navigator.clipboard.writeText(post.body);
+          await navigator.clipboard.writeText(plainText(post.body, 'show'));
+          break;
+        case 'link':
+          await navigator.clipboard.writeText(siteUrl(`messages/ch/${handle}?m=${post.id}`));
+          notify('Ссылка скопирована');
           break;
         case 'forward':
-          setForwarding(post);
+          setForwarding(forwardingOf('channel', item, previewText(post.body, post.attachment)));
           break;
         case 'pin':
           await togglePin(post.id);
@@ -220,14 +261,18 @@ function ChannelPane({ handle }: { handle: string }) {
         case 'closePoll':
           if (post.poll) put({ ...post, poll: (await api.closePoll(post.poll.id)).poll });
           break;
-        case 'delete':
-          if (!window.confirm('Удалить публикацию? Она исчезнет у всех подписчиков вместе с комментариями.')) return;
-          await api.deleteChannelPost(handle, post.id);
+        case 'delete': {
+          // У альбома удаляются все его снимки разом — как в переписке.
+          const ids = action.ids ?? [post.id];
+          const what = ids.length > 1 ? `альбом — ${ids.length} ${plural(ids.length, 'снимок', 'снимка', 'снимков')}` : 'публикацию';
+          if (!window.confirm(`Удалить ${what}? Исчезнет у всех подписчиков вместе с комментариями.`)) return;
+          for (const id of ids) await api.deleteChannelPost(handle, id);
           edits.current += 1;
-          setPosts((prev) => prev.filter((p) => p.id !== post.id));
-          if (mode?.id === post.id) setMode(null);
+          setPosts((prev) => prev.filter((p) => !ids.includes(p.id)));
+          if (mode && ids.includes(mode.id)) setMode(null);
           refreshList();
           break;
+        }
         case 'reply':
           break;
       }
@@ -277,6 +322,8 @@ function ChannelPane({ handle }: { handle: string }) {
     replyTo: null,
     reactions: p.reactions,
     attachment: p.attachment,
+    expiresAt: p.expiresAt ?? null,
+    albumId: p.albumId,
     poll: p.poll,
     canEdit: owner && !p.poll && editable(p.createdAt),
     canDelete: owner,
@@ -286,7 +333,7 @@ function ChannelPane({ handle }: { handle: string }) {
   }));
 
   return (
-    <div className="pane">
+    <div className="pane" data-chat-theme={theme ?? undefined}>
       <PaneHead
         avatar={channel ? <ChannelAvatar title={channel.title} size="sm" /> : null}
         title={channel?.title ?? ''}
@@ -304,6 +351,16 @@ function ChannelPane({ handle }: { handle: string }) {
             >
               <Icon name="search" />
             </button>
+              <button
+                className={themeOpen ? 'icon-btn on' : 'icon-btn'}
+                type="button"
+                aria-expanded={themeOpen}
+                aria-label="Оформление"
+                title="Оформление"
+                onClick={() => setThemeOpen((v) => !v)}
+              >
+                <Icon name="palette" />
+              </button>
             <button
               className={infoOpen ? 'icon-btn on' : 'icon-btn'}
               type="button"
@@ -319,6 +376,13 @@ function ChannelPane({ handle }: { handle: string }) {
         }
       />
 
+      {themeOpen && (
+        <div className="pane-panel">
+          <ThemePicker value={theme} onChange={(next) => void setTheme(next)} />
+          <p className="settings-note">Тема видна только вам — на всех ваших устройствах.</p>
+        </div>
+      )}
+
       {searchOpen && (
         <ConversationSearch
           onSearch={async (q) => (await api.searchChannel(handle, q)).results}
@@ -330,11 +394,11 @@ function ChannelPane({ handle }: { handle: string }) {
         />
       )}
 
-      {pinned && (
+      {pins.length > 0 && (
         <PinnedBar
-          pinned={pinned}
-          onOpen={() => void reveal(pinned.id)}
-          onUnpin={owner ? () => void api.unpinPost(handle).then(() => setPinned(null)).catch(() => undefined) : undefined}
+          pins={pins}
+          onOpen={(id) => void reveal(id)}
+          onUnpin={owner ? (id) => void api.unpinPost(handle, id).then((r) => setPins(r.pins)).catch(() => undefined) : undefined}
         />
       )}
 
@@ -361,8 +425,9 @@ function ChannelPane({ handle }: { handle: string }) {
         loadingMore={loadingMore}
         onLoadOlder={() => void loadOlder()}
         onAction={(action, item) => void act(action, item)}
-        actions={{ reply: false, pin: owner }}
-        pinnedId={pinned?.id ?? null}
+        selection={selection}
+        actions={{ reply: false, pin: owner, link: true }}
+        pinnedIds={pins.map((x) => x.id)}
         jump={jump}
         variant="channel"
         empty={
@@ -381,11 +446,24 @@ function ChannelPane({ handle }: { handle: string }) {
       />
 
       {error && <p className="error pane-error">{error}</p>}
+      <PaneNotice text={notice} />
 
-      {owner ? (
+      {selection.active ? (
+        <SelectionBar
+          selection={selection}
+          items={items}
+          from="channel"
+          who={() => channel?.title ?? ''}
+          onForward={setForwarding}
+          onDelete={owner ? deleteMany : undefined}
+        />
+      ) : owner ? (
         <>
+          {channel && <AutoDeleteNote seconds={channel.autoDelete} />}
           <ScheduledBar kind="channel" target={handle} version={scheduledVersion} onSent={refreshList} />
           <Composer
+            key={`channel:${handle}`}
+            draft={{ kind: 'channel', target: handle }}
             placeholder="Опубликовать…"
             onSchedule={async (text, at) => {
               await api.schedule('channel', handle, text, at.toISOString());
@@ -396,6 +474,7 @@ function ChannelPane({ handle }: { handle: string }) {
             onCreatePoll={() => setPollOpen(true)}
             mode={mode}
             onCancelMode={() => setMode(null)}
+            albums
             autoFocus
           />
         </>
@@ -425,8 +504,8 @@ function ChannelPane({ handle }: { handle: string }) {
 
       {forwarding && (
         <ForwardDialog
-          source={{ from: 'channel', id: forwarding.id }}
-          preview={previewText(forwarding.body, forwarding.attachment)}
+          groups={forwarding.groups}
+          preview={forwarding.preview}
           onClose={() => setForwarding(null)}
         />
       )}
@@ -523,7 +602,23 @@ function ChannelInfo({ channel, busy, onSubscribe, onUpdated, onDeleted }: InfoP
               <dd>{channel.subscriberCount}</dd>
             </div>
           </dl>
+          {/* Каналы открыты всем, кто вошёл: ссылка — просто адрес канала. */}
+          <ShareLink path={`messages/ch/${channel.handle}`} label="Ссылка на канал" />
           <div className="members-actions">
+            {channel.iAmOwner && (
+              <AutoDeleteSelect
+                value={channel.autoDelete}
+                disabled={saving}
+                onChange={(s) => {
+                  setSaving(true);
+                  api
+                    .updateChannel(channel.handle, { autoDelete: s })
+                    .then((res) => onUpdated(res.channel))
+                    .catch((err) => setError(err instanceof ApiError ? err.message : 'Не удалось сохранить'))
+                    .finally(() => setSaving(false));
+                }}
+              />
+            )}
             {channel.iAmOwner ? (
               <>
                 <button className="act" type="button" onClick={() => setEditing(true)}>

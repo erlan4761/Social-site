@@ -3,8 +3,13 @@ import { Router } from 'express';
 import { db, nowIso } from '../db.js';
 import {
   hashPassword, verifyPassword, createSession, destroySession,
-  setSessionCookie, publicUser, SESSION_COOKIE,
+  setSessionCookie, selfUser, SESSION_COOKIE, assertNotBanned,
 } from '../auth.js';
+import { notifyLogin } from '../notifications.js';
+import {
+  backupCodesLeft, dropTwoFactorTicket, failTwoFactorTicket, issueTwoFactorTicket, readTwoFactorTicket, twoFactorOn,
+  useSecondFactor,
+} from '../twoFactor.js';
 import { PUBLIC_URL, sendMail } from '../email.js';
 import * as v from '../validate.js';
 
@@ -12,30 +17,13 @@ export const router = Router();
 
 const RESET_TTL_MS = 30 * 60_000;
 
-router.post('/register', async (req, res, next) => {
-  try {
-    const uname = v.username(req.body?.username);
-    const displayName = v.str(req.body?.displayName || req.body?.username, 'имя', { min: 1, max: 40 });
-    const mail = v.email(req.body?.email);
-    const pwd = v.password(req.body?.password);
-
-    const takenName = db.prepare('SELECT 1 FROM users WHERE username = ?').get(uname);
-    if (takenName) return res.status(409).json({ error: 'Это имя пользователя уже занято' });
-
-    const takenMail = db.prepare('SELECT 1 FROM users WHERE email = ?').get(mail);
-    if (takenMail) return res.status(409).json({ error: 'На этот email уже зарегистрирован аккаунт' });
-
-    const info = db.prepare(`
-      INSERT INTO users (username, display_name, bio, email, password_hash, created_at)
-      VALUES (?, ?, '', ?, ?, ?)
-    `).run(uname, displayName, mail, await hashPassword(pwd), nowIso());
-
-    const user = db.prepare('SELECT * FROM users WHERE id = ?').get(info.lastInsertRowid);
-    setSessionCookie(res, createSession(user.id, req.get('user-agent')));
-    res.status(201).json({ user: publicUser(user) });
-  } catch (err) {
-    next(err);
-  }
+/**
+ * Регистрация по логину и почте закрыта: новые аккаунты — только по номеру
+ * телефона (routes/phone.js). Ответ 410 и подсказка, куда идти, — для старых
+ * клиентов и для тех, кто стучится сюда напрямую.
+ */
+router.post('/register', (_req, res) => {
+  res.status(410).json({ error: 'Регистрация — только по номеру телефона' });
 });
 
 router.post('/login', async (req, res, next) => {
@@ -45,12 +33,44 @@ router.post('/login', async (req, res, next) => {
     const user = db.prepare('SELECT * FROM users WHERE username = ?').get(uname);
 
     // Same response for unknown user and wrong password: no account enumeration.
-    if (!user || !(await verifyPassword(pwd, user.password_hash))) {
+    // Аккаунт, созданный по номеру, по логину не входит: его пароль — второй
+    // шаг после кода из SMS, а не замена ему.
+    if (!user || !user.password_login || !(await verifyPassword(pwd, user.password_hash))) {
       return res.status(401).json({ error: 'Неверное имя пользователя или пароль' });
     }
+    // После пароля: подбирающий пароль не узнает, заблокирован ли аккаунт.
+    assertNotBanned(user);
+    // Включён вход с кодом — сеанса ещё нет, только билет на второй шаг.
+    if (twoFactorOn(user)) return res.json({ status: 'two-factor', ticket: issueTwoFactorTicket(user.id) });
 
     setSessionCookie(res, createSession(user.id, req.get('user-agent')));
-    res.json({ user: publicUser(user) });
+    notifyLogin(user.id, req.get('user-agent'));
+    res.json({ user: selfUser(user) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * Второй шаг входа: код из приложения или резервный. Один путь для входа по
+ * логину и по номеру — билет выдают оба. Неверный код тратит попытку билета.
+ */
+router.post('/2fa', (req, res, next) => {
+  try {
+    const ticket = readTwoFactorTicket(req.body?.ticket);
+    if (!ticket) return res.status(410).json({ error: 'Время на ввод кода вышло — войдите заново' });
+    const user = db.prepare('SELECT * FROM users WHERE id = ?').get(ticket.user_id);
+    const how = user && twoFactorOn(user) ? useSecondFactor(user, req.body?.code) : null;
+    if (!how) {
+      failTwoFactorTicket(ticket);
+      return res.status(403).json({ error: 'Код не подходит' });
+    }
+    dropTwoFactorTicket(ticket.token);
+    assertNotBanned(user);
+    setSessionCookie(res, createSession(user.id, req.get('user-agent')));
+    notifyLogin(user.id, req.get('user-agent'));
+    // Вошли резервным — пусть человек видит, сколько их осталось.
+    res.json({ user: selfUser(user), ...(how === 'backup' ? { backupCodesLeft: backupCodesLeft(user.id) } : {}) });
   } catch (err) {
     next(err);
   }
@@ -90,7 +110,7 @@ router.post('/forgot-password', async (req, res, next) => {
       const link = `${PUBLIC_URL}/reset-password/${token}`;
       await sendMail({
         to: mail,
-        subject: 'Восстановление пароля — Хроника',
+        subject: 'Восстановление пароля — Duet',
         text: `Кто-то запросил сброс пароля для этого email.\n\nСсылка действует 30 минут:\n${link}\n\nЕсли это были не вы — просто игнорируйте письмо.`,
       });
     }

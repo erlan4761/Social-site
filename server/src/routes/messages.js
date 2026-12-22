@@ -4,14 +4,16 @@ import { requireAuth } from '../auth.js';
 import { blockPairSql, isBlockedPair } from '../blocks.js';
 import { publicUrl } from '../media.js';
 import {
-  ATTACH_INSERT_COLUMNS, FWD_COLUMNS, assertEditable, attachmentOf, attachmentUpload, attachmentValues,
+  ATTACH_INSERT_COLUMNS, FWD_COLUMNS, assertEditable, checkAlbum, readAlbum, attachmentOf, attachmentUpload, attachmentValues,
   clearTyping, copyAttachment, decorate, readSticker, dmKey, dropAttachment, emojiOf, extraFields, forwardSource, isForwarded, fwdJoin,
-  isTyping, readAttachment, replyIdOf, searchQuery, searchResult, searchRows, setTyping,
+  isSilent, isTyping, readAttachment, replyIdOf, searchQuery, searchResult, searchRows, setTyping,
 } from '../messageExtras.js';
 import { markNotificationsRead, notify } from '../notifications.js';
-import { dmUnreadTotal, prefFor, prefsOf } from '../prefs.js';
-import { dmScope, pin, pinnedPreview, unpin, unpinIfPinned } from '../pins.js';
-import { presenceFor } from '../presence.js';
+import { dmUnreadTotal, inArchive, prefFor, prefsOf } from '../prefs.js';
+import { dmScope, pin, pinsPayload, unpin, unpinIfPinned } from '../pins.js';
+import { clearDraft, draftsOf } from '../drafts.js';
+import { dmAutoDelete, expiryFor, readAutoDelete, setDmAutoDelete } from '../autoDelete.js';
+import { presenceFor, privacyOf } from '../presence.js';
 import * as v from '../validate.js';
 
 export const router = Router();
@@ -39,6 +41,10 @@ const serialize = (row) => ({
   readAt: row.read_at,
   attachment: attachmentOf('dm', row),
   ...extraFields(row),
+  // Запись о звонке (calls.js): у обычного сообщения — null.
+  call: row.call ? JSON.parse(row.call) : null,
+  // Когда исчезнет по таймеру автоудаления; null — не исчезнет.
+  expiresAt: row.expires_at ?? null,
 });
 
 /** Одно сообщение пары целиком: с цитатой и реакциями, как в переписке. */
@@ -57,12 +63,12 @@ const PAIR_SQL = '((m.from_id = :me AND m.to_id = :other) OR (m.from_id = :other
  * Время визита — глазами смотрящего (presence.js): при блокировке его нет
  * вовсе, а спрятанное настройкой заменяется на «был(а) недавно».
  */
-const person = (row, viewerId, blocked) => ({
+const person = (row, viewerId, blocked, viewerPrivacy) => ({
   id: row.id,
   username: row.username,
   displayName: row.display_name,
   avatarUrl: publicUrl('avatar', row.avatar_path),
-  ...presenceFor(viewerId, row, { blocked }),
+  ...presenceFor(viewerId, row, { blocked, viewerPrivacy }),
 });
 
 // Один и тот же текст в обе стороны. Если заблокированному ответить «вас
@@ -108,7 +114,7 @@ router.get('/', (req, res) => {
     )
     SELECT
       u.id, u.username, u.display_name, u.avatar_path, u.last_seen_at, u.last_seen_privacy,
-      m.id AS msg_id, m.body, m.created_at, m.from_id, m.to_id, m.read_at, m.edited_at,
+      m.id AS msg_id, m.body, m.created_at, m.from_id, m.to_id, m.read_at, m.edited_at, m.call,
       m.attach_path, m.attach_kind, m.attach_mime, m.attach_name, m.attach_size, m.attach_duration, m.attach_wave,
       (SELECT COUNT(*) FROM messages x
        WHERE x.to_id = :me AND x.from_id = u.id AND x.read_at IS NULL) AS unread,
@@ -120,6 +126,8 @@ router.get('/', (req, res) => {
   `).all({ me, viewerId: me });
 
   const prefs = prefsOf(me, 'dm');
+  const drafts = draftsOf(me, 'dm');
+  const myPrivacy = privacyOf(me);
   res.json({
     // История не удаляется и диалог не исчезает из списка: блокировка — это
     // «дальше не пишем», а не «этого разговора не было». Флаг нужен клиенту,
@@ -129,12 +137,14 @@ router.get('/', (req, res) => {
       // Превью в списке: цитата и реакции там не показываются, запросы за ними не нужны.
       const { replyToId, ...last } = serialize({ ...row, id: row.msg_id });
       return {
-        user: person(row, me, Boolean(row.blocked)),
+        user: person(row, me, Boolean(row.blocked), myPrivacy),
         unread: row.unread,
         blocked: Boolean(row.blocked),
         lastMessage: { ...last, replyTo: null, reactions: [] },
         pinnedAt: pref.pinnedAt,
         muted: pref.muted,
+        archived: inArchive(pref, row.created_at),
+        draft: drafts.get(row.id) ?? null,
       };
     }),
     unreadTotal: unreadTotal(me),
@@ -174,15 +184,35 @@ router.get('/:username', (req, res) => {
     blocked,
     // «Печатает…» — тоже только вне блокировки.
     typing: !blocked && isTyping(dmKey(me, other.id), other.id),
-    pinned: pinnedPreview('dm', dmScope(me, other.id), (id) => pairMessage(id, me, other.id)),
+    ...pinsPayload('dm', dmScope(me, other.id), (id) => pairMessage(id, me, other.id)),
+    autoDelete: dmAutoDelete(me, other.id),
   });
 });
 
 /**
+ * Таймер автоудаления пары — общий: включить, сменить и выключить его может
+ * любой из двоих, как в Телеграме. Касается только новых сообщений.
+ */
+router.put('/:username/auto-delete', (req, res, next) => {
+  try {
+    const other = otherOr404(req, res);
+    if (!other) return;
+    if (isBlockedPair(req.user.id, other.id)) return res.status(403).json({ error: BLOCKED_CHAT_MESSAGE });
+    const seconds = readAutoDelete(req.body?.seconds);
+    if (seconds === undefined) return res.status(400).json({ error: 'Нужен таймер: seconds' });
+    setDmAutoDelete(req.user.id, other.id, seconds);
+    res.json({ autoDelete: seconds });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
  * Отправка. Обычное сообщение, ответ (`replyTo` — id сообщения этой же пары),
- * пересылка (`forward: {from: 'dm'|'chat', id}` — текст и вложение берутся из
- * оригинала) и сообщение с вложением: multipart, файл в поле `file`, подпись в
- * `body` необязательна. Голосовое — тот же файл с `voice=1`, `duration` и `wave`.
+ * пересылка (`forward: {from: 'dm'|'chat'|'channel', id}` — текст и вложение
+ * берутся из оригинала; с `album` — снимок пересылаемого альбома) и сообщение
+ * с вложением: multipart, файл в поле `file`, подпись в `body` необязательна.
+ * Голосовое — тот же файл с `voice=1`, `duration` и `wave`.
  */
 router.post('/:username', attachmentUpload.single('file'), async (req, res, next) => {
   let attachment = null;
@@ -214,19 +244,27 @@ router.post('/:username', attachmentUpload.single('file'), async (req, res, next
 
     // Файл — последним: всё, что может отказать без него, уже проверено, и
     // на диск не попадёт вложение к сообщению, которого не будет.
+    const album = req.file || forward ? readAlbum(req.body?.album) : null;
     attachment = forward ? await copyAttachment(forward.attachment) : await readAttachment(req.file, req.body);
+    if (album) {
+      const rows = db.prepare('SELECT from_id, to_id FROM messages WHERE album_id = ?').all(album);
+      checkAlbum(album, attachment, rows, (r) => r.from_id === me && r.to_id === other.id);
+    }
 
     const info = db.prepare(`
-      INSERT INTO messages (from_id, to_id, body, created_at, read_at, reply_to_id, fwd_user_id, fwd_channel_id, sticker, ${ATTACH_INSERT_COLUMNS})
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(me, other.id, body, nowIso(), saved ? nowIso() : null, replyTo, forward?.fwdUserId ?? null, forward?.fwdChannelId ?? null, sticker ?? forward?.sticker ?? null, ...attachmentValues(attachment));
+      INSERT INTO messages (from_id, to_id, body, created_at, read_at, reply_to_id, fwd_user_id, fwd_channel_id, sticker, album_id, expires_at, ${ATTACH_INSERT_COLUMNS})
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(me, other.id, body, nowIso(), saved ? nowIso() : null, replyTo, forward?.fwdUserId ?? null, forward?.fwdChannelId ?? null, sticker ?? forward?.sticker ?? null, album, expiryFor('dm', other.id, me), ...attachmentValues(attachment));
 
     clearTyping(dmKey(me, other.id), me);
+    // Отправленный текст — больше не черновик. Стикер и пересылка его не трогают.
+    if (!sticker && !forward) clearDraft(me, 'dm', other.id);
 
     // Одно событие на диалог: notify() убирает предыдущее непрочитанное
     // уведомление от того же собеседника, иначе лента событий стала бы
     // копией переписки.
-    if (!saved) notify({ userId: other.id, actorId: me, kind: 'message' });
+    // «Без звука» (`silent`) — событие есть, пуш не звенит.
+    if (!saved) notify({ userId: other.id, actorId: me, kind: 'message', silent: isSilent(req.body?.silent) });
 
     const row = db.prepare(`${MESSAGE_SELECT} WHERE m.id = ?`).get(Number(info.lastInsertRowid));
     res.status(201).json({ message: full(row, me, other.id) });
@@ -293,8 +331,20 @@ router.put('/:username/typing', (req, res) => {
 router.delete('/:username/pin', (req, res) => {
   const other = otherOr404(req, res);
   if (!other) return;
+  // Без номера — открепить все: «Открепить все» в Телеграме.
   unpin('dm', dmScope(req.user.id, other.id));
-  res.json({ ok: true });
+  res.json({ ok: true, pinned: null, pins: [] });
+});
+
+/** Открепить одно из закреплённых. Удалённое сообщение открепляется и так. */
+router.delete('/:username/:id/pin', (req, res) => {
+  const other = otherOr404(req, res);
+  if (!other) return;
+  const me = req.user.id;
+  const id = Number.parseInt(req.params.id, 10);
+  if (!Number.isSafeInteger(id) || id <= 0) return res.status(404).json({ error: MESSAGE_NOT_FOUND });
+  unpin('dm', dmScope(me, other.id), id);
+  res.json(pinsPayload('dm', dmScope(me, other.id), (x) => pairMessage(x, me, other.id)));
 });
 
 router.put('/:username/:id/pin', (req, res) => {
@@ -305,7 +355,7 @@ router.put('/:username/:id/pin', (req, res) => {
   if (!msg) return res.status(404).json({ error: MESSAGE_NOT_FOUND });
   if (isBlockedPair(me, other.id)) return res.status(403).json({ error: BLOCKED_CHAT_MESSAGE });
   pin('dm', dmScope(me, other.id), msg.id, me);
-  res.json({ pinned: pinnedPreview('dm', dmScope(me, other.id), (id) => pairMessage(id, me, other.id)) });
+  res.json(pinsPayload('dm', dmScope(me, other.id), (id) => pairMessage(id, me, other.id)));
 });
 
 /** Правка своего сообщения — в течение 48 часов. Пересланное не правится: это чужие слова. */
@@ -320,6 +370,7 @@ router.patch('/:username/:id', (req, res, next) => {
     assertEditable(msg.from_id, msg.created_at, me);
     if (isForwarded(msg)) return res.status(403).json({ error: 'Пересланное сообщение изменить нельзя' });
     if (msg.sticker) return res.status(403).json({ error: 'Стикер изменить нельзя' });
+    if (msg.call) return res.status(403).json({ error: 'Запись о звонке изменить нельзя' });
     if (isBlockedPair(me, other.id)) return res.status(403).json({ error: BLOCKED_CHAT_MESSAGE });
 
     // У сообщения с вложением подпись можно и убрать: фото остаётся сообщением.

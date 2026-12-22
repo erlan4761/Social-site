@@ -15,9 +15,16 @@ function targetOf(event: NotificationItem) {
   switch (event.kind) {
     case 'like':
     case 'comment':
+    case 'comment_reply':
+    case 'post_mention':
+    case 'repost':
+    case 'quote':
       return event.post ? `/p/${event.post.id}` : profile;
     case 'follow':
+    case 'follow_accept':
       return profile;
+    case 'follow_request':
+      return '/requests';
     case 'message':
       return `/messages/${event.actor.username}`;
     case 'chat_message':
@@ -26,6 +33,9 @@ function targetOf(event: NotificationItem) {
     case 'mention':
       if (!event.chat) return '/messages';
       return event.message ? `/messages/c/${event.chat.id}?m=${event.message.id}` : `/messages/c/${event.chat.id}`;
+    case 'new_login':
+      // Там список сеансов: чужой можно завершить.
+      return '/settings';
   }
 }
 
@@ -38,8 +48,20 @@ function lineOf(event: NotificationItem) {
       return `${who} отметил вашу запись`;
     case 'comment':
       return `${who} ответил вам`;
+    case 'comment_reply':
+      return `${who} ответил на ваш комментарий`;
+    case 'post_mention':
+      return event.comment ? `${who} упомянул вас в комментарии` : `${who} упомянул вас в записи`;
+    case 'repost':
+      return `${who} сделал репост вашей записи`;
+    case 'quote':
+      return `${who} процитировал вашу запись`;
     case 'follow':
       return `${who} подписался на вас`;
+    case 'follow_request':
+      return `${who} просит подписаться на вас`;
+    case 'follow_accept':
+      return `${who} принял вашу заявку на подписку`;
     case 'message':
       return `${who} написал вам`;
     case 'chat_message':
@@ -48,14 +70,18 @@ function lineOf(event: NotificationItem) {
       return event.chat ? `Вас добавили в чат «${event.chat.title}»` : 'Вас добавили в чат';
     case 'mention':
       return event.chat ? `${who} упомянул(а) вас в чате «${event.chat.title}»` : `${who} упомянул(а) вас`;
+    case 'new_login':
+      return `Вход в аккаунт: ${event.device ?? 'новое устройство'}`;
   }
 }
 
 /** Цитата предмета: у ответа — сам ответ, у отметки — начало записи. */
 function quoteOf(event: NotificationItem) {
-  if (event.kind === 'comment') return event.comment?.excerpt ?? null;
-  if (event.kind === 'like') return event.post?.excerpt ?? null;
+  if (event.kind === 'comment' || event.kind === 'comment_reply') return event.comment?.excerpt ?? null;
+  if (event.kind === 'post_mention') return event.comment?.excerpt ?? event.post?.excerpt ?? null;
+  if (event.kind === 'like' || event.kind === 'repost' || event.kind === 'quote') return event.post?.excerpt ?? null;
   if (event.kind === 'mention') return event.message?.excerpt ?? null;
+  if (event.kind === 'new_login') return 'Если это были не вы — завершите этот сеанс в настройках.';
   return null;
 }
 

@@ -1,9 +1,11 @@
 import { type AttachmentInput, type Channel, type ChannelSummary, type PollInput } from '../../api';
 import { type DbChannel, type DbChannelPost, type DbChannelComment, db, id, tick, fail } from '../store';
 import { requireMe, blockedPair, hidden } from '../model/people';
-import { EDIT_WINDOW_MS, attachmentFrom, setReaction, findHits } from '../model/messages';
-import { pinnedOf, setPin, pinPreview } from '../model/folders';
+import { EDIT_WINDOW_MS, attachmentFrom, setReaction, findHits, checkAlbum } from '../model/messages';
+import { addPin, removePin, pinsPayload } from '../model/folders';
 import { prefFields, dropPrefs } from '../model/notifications';
+import { clearDraft, draftOf } from '../model/drafts';
+import { expiryFor } from '../model/autoDelete';
 import { pollOf, readPoll, addPoll } from '../model/polls';
 import { CHANNEL_HANDLE_RE, channelBy, requireChannel, requireOwner, subOf, channelUnread, toChannel, toChannelPost, postsOf, requirePost, toChannelComment } from '../model/channels';
 
@@ -21,7 +23,8 @@ export const channelsApi = {
         const last = postsOf(c.id).at(-1) ?? null;
         return {
           ...toChannel(c), unread: channelUnread(s), lastPost: last ? toChannelPost(last) : null,
-          ...prefFields(u.id, 'channel', c.id),
+          ...prefFields(u.id, 'channel', c.id, last?.createdAt ?? null),
+          draft: draftOf(u.id, 'channel', c.id),
         };
       })
       .sort((a, b) => (b.lastPost?.createdAt ?? b.createdAt).localeCompare(a.lastPost?.createdAt ?? a.createdAt));
@@ -61,8 +64,12 @@ export const channelsApi = {
 
   channel: (handle: string) => tick({ channel: toChannel(requireChannel(handle).c) }),
 
-  updateChannel: (handle: string, input: { title?: string; description?: string }) => {
+  updateChannel: (handle: string, input: { title?: string; description?: string; autoDelete?: number }) => {
     const { c } = requireOwner(handle);
+    if (input.autoDelete !== undefined) {
+      if (![0, 86_400, 604_800, 2_592_000].includes(input.autoDelete)) fail(400, 'Автоудаление — выключено, сутки, неделя или месяц');
+      c.autoDelete = input.autoDelete;
+    }
     if (input.title !== undefined) {
       if (!input.title.trim()) fail(400, '«название канала»: минимум 1 символов');
       c.title = input.title.trim().slice(0, 60);
@@ -119,7 +126,7 @@ export const channelsApi = {
       channel: toChannel(c),
       posts: page.map(toChannelPost),
       nextCursor: list.length > 20 ? page[0].id : null,
-      pinned: pinPreview('channel', c.id, postsOf(c.id)),
+      ...pinsPayload('channel', c.id, postsOf(c.id)),
     });
   },
 
@@ -129,10 +136,15 @@ export const channelsApi = {
     const attachment = 'file' in input ? attachmentFrom(input) : null;
     if (!body && !attachment) fail(400, '«публикация»: минимум 1 символов');
     if (body.length > 4000) fail(400, '«публикация»: максимум 4000 символов');
+    const album = 'file' in input ? input.album : undefined;
+    const albumId = checkAlbum(album, attachment,
+      db.channelPosts.filter((x) => x.albumId && x.albumId === album).map((x) => ({ mine: x.channelId === c.id })));
     const post: DbChannelPost = {
       id: id(), channelId: c.id, authorId: u.id, body, createdAt: new Date().toISOString(), editedAt: null, attachment,
+      expiresAt: expiryFor('channel', c.id), albumId,
     };
     db.channelPosts.push(post);
+    clearDraft(u.id, 'channel', c.id);
     const s = subOf(c.id, u.id);
     if (s) s.lastReadId = post.id;
     return tick({ post: toChannelPost(post) });
@@ -156,7 +168,7 @@ export const channelsApi = {
     const { c } = requireOwner(handle);
     const post = requirePost(c.id, postId);
     db.channelPosts = db.channelPosts.filter((p) => p.id !== post.id);
-    if (pinnedOf('channel', c.id)?.messageId === post.id) setPin('channel', c.id, null);
+    removePin('channel', c.id, post.id);
     db.channelComments = db.channelComments.filter((x) => x.postId !== post.id);
     db.postReactions = db.postReactions.filter((r) => r.messageId !== post.id);
     return tick({ ok: true as const });
@@ -210,14 +222,14 @@ export const channelsApi = {
   pinPost: (handle: string, postId: number) => {
     const { c } = requireOwner(handle);
     const post = requirePost(c.id, postId);
-    setPin('channel', c.id, post.id);
-    return tick({ pinned: pinPreview('channel', c.id, postsOf(c.id)) });
+    addPin('channel', c.id, post.id);
+    return tick(pinsPayload('channel', c.id, postsOf(c.id)));
   },
 
-  unpinPost: (handle: string) => {
+  unpinPost: (handle: string, id?: number) => {
     const { c } = requireOwner(handle);
-    setPin('channel', c.id, null);
-    return tick({ ok: true as const });
+    removePin('channel', c.id, id ?? null);
+    return tick(pinsPayload('channel', c.id, postsOf(c.id)));
   },
 
   publishPoll: (handle: string, input: PollInput) => {

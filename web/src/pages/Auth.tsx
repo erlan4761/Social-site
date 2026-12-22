@@ -1,123 +1,603 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import { Link, Navigate, useNavigate } from 'react-router-dom';
-import { api, ApiError } from '../api';
+import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom';
+import { api, ApiError, type User } from '../api';
+import { QrCode } from '../components/QrCode';
+import { EMPTY_PHONE, PhoneField } from '../components/PhoneField';
+import { formatPhone, toE164 } from '../phone';
 import { useSession } from '../session';
+
+/**
+ * Вход и регистрация — одним путём, как в Телеграме: номер → код из SMS →
+ * дальше либо сразу внутрь, либо пароль (двухэтапная проверка), либо логин и
+ * имя для нового номера. Отдельной «регистрации» нет: новый номер и есть она.
+ *
+ * Старые аккаунты, созданные до входа по номеру, входят и по логину с паролем —
+ * это отдельная ссылка под формой.
+ */
+
+type Step =
+  | { kind: 'phone' }
+  | { kind: 'code'; phone: string; resendAt: number; demoCode?: string }
+  | { kind: 'signup'; phone: string; ticket: string }
+  | { kind: 'password'; phone: string; ticket: string }
+  | { kind: 'legacy' }
+  | { kind: 'qr' }
+  | { kind: 'two-factor'; ticket: string };
+
+/** Куда вернуть после входа: только путь этого же сайта, не чужой адрес. */
+function backTo(state: unknown) {
+  const from = (state as { from?: unknown } | null)?.from;
+  return typeof from === 'string' && from.startsWith('/') && !from.startsWith('//') ? from : '/';
+}
+
+const errorText = (err: unknown) => (err instanceof ApiError ? err.message : 'Не получилось. Попробуйте ещё раз.');
 
 export function Auth({ mode }: { mode: 'login' | 'register' }) {
   const { user, ready, setUser } = useSession();
   const navigate = useNavigate();
+  const target = backTo(useLocation().state);
+  const [step, setStep] = useState<Step>({ kind: 'phone' });
 
-  const [username, setUsername] = useState('');
-  const [displayName, setDisplayName] = useState('');
-  const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('');
-  const [error, setError] = useState<string | null>(null);
+  if (ready && user) return <Navigate to={target} replace />;
+
+  const done = (u: User) => {
+    setUser(u);
+    navigate(target, { replace: true });
+  };
+
+  return (
+    <div className="center">
+      <div className="auth">
+        <span className="wordmark">duet</span>
+        {step.kind === 'phone' && (
+          <p className="auth-lede">
+            {mode === 'register'
+              ? 'Регистрация — по номеру телефона: пришлём код в SMS, и аккаунт готов.'
+              : 'Войдите по номеру телефона — пришлём код в SMS. Нового номера ещё нет? Это и есть регистрация.'}
+          </p>
+        )}
+
+        {step.kind === 'phone' && (
+          <PhoneStep onSent={(phone, resendIn, demoCode) => setStep({ kind: 'code', phone, resendAt: Date.now() + resendIn * 1000, demoCode })} />
+        )}
+        {step.kind === 'code' && (
+          <CodeStep
+            step={step}
+            onBack={() => setStep({ kind: 'phone' })}
+            onResent={(resendIn, demoCode) => setStep({ ...step, resendAt: Date.now() + resendIn * 1000, demoCode })}
+            onVerdict={(v) => {
+              if (v.status === 'signed-in') done(v.user);
+              else if (v.status === 'two-factor') setStep({ kind: 'two-factor', ticket: v.ticket });
+              else setStep({ kind: v.status, phone: step.phone, ticket: v.ticket });
+            }}
+          />
+        )}
+        {step.kind === 'signup' && <SignupStep step={step} onDone={done} />}
+        {step.kind === 'password' && (
+          <PasswordStep
+            step={step}
+            onDone={done}
+            onTwoFactor={(ticket) => setStep({ kind: 'two-factor', ticket })}
+            onRestart={() => setStep({ kind: 'phone' })}
+          />
+        )}
+        {step.kind === 'legacy' && <LegacyLogin onDone={done} onTwoFactor={(ticket) => setStep({ kind: 'two-factor', ticket })} />}
+        {step.kind === 'two-factor' && <TwoFactorStep ticket={step.ticket} onDone={done} onRestart={() => setStep({ kind: 'phone' })} />}
+        {step.kind === 'qr' && <QrStep onDone={done} />}
+
+        <p className="auth-switch">
+          {step.kind === 'legacy' || step.kind === 'qr' ? (
+            <button className="btn link" type="button" onClick={() => setStep({ kind: 'phone' })}>
+              Войти по номеру телефона
+            </button>
+          ) : step.kind === 'phone' ? (
+            <>
+              Уже вошли на телефоне?{' '}
+              <button className="btn link" type="button" onClick={() => setStep({ kind: 'qr' })}>
+                Войти по QR-коду
+              </button>
+              <br />
+              Аккаунт создан до входа по номеру?{' '}
+              <button className="btn link" type="button" onClick={() => setStep({ kind: 'legacy' })}>
+                Войти по логину и паролю
+              </button>
+            </>
+          ) : null}
+        </p>
+      </div>
+    </div>
+  );
+}
+
+/* ─ Номер ────────────────────────────────────────────────────────────── */
+
+function PhoneStep({ onSent }: { onSent: (phone: string, resendIn: number, demoCode?: string) => void }) {
+  const [phone, setPhone] = useState(EMPTY_PHONE);
   const [busy, setBusy] = useState(false);
-
-  if (ready && user) return <Navigate to="/" replace />;
-
-  const isRegister = mode === 'register';
+  const [error, setError] = useState<string | null>(null);
 
   async function submit(e: FormEvent) {
     e.preventDefault();
     setBusy(true);
     setError(null);
     try {
-      const res = isRegister
-        ? await api.register({ username, displayName: displayName || username, email, password })
-        : await api.login({ username, password });
-      setUser(res.user);
-      navigate('/', { replace: true });
+      const res = await api.phoneStart(toE164(phone.dial, phone.number));
+      onSent(res.phone, res.resendIn, res.demoCode);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Не получилось. Попробуйте ещё раз.');
-    } finally {
+      setError(errorText(err));
       setBusy(false);
     }
   }
 
   return (
-    <div className="center">
-      <div className="auth">
-        <span className="wordmark">хроника</span>
-        <p className="auth-lede">
-          Место для того, что вы думаете, а не для того, что вы сняли. Только текст, только ваш
-          голос.
+    <form onSubmit={submit}>
+      {error && <p className="error">{error}</p>}
+      <PhoneField value={phone} onChange={setPhone} autoFocus />
+      <p className="hint">Можно и целиком, с «+»: тогда код страны слева не важен.</p>
+      <button className="btn block" type="submit" disabled={busy}>
+        {busy ? 'Отправляю код…' : 'Получить код'}
+      </button>
+    </form>
+  );
+}
+
+/* ─ Код ──────────────────────────────────────────────────────────────── */
+
+type CodeProps = {
+  step: Extract<Step, { kind: 'code' }>;
+  onBack: () => void;
+  onResent: (resendIn: number, demoCode?: string) => void;
+  onVerdict: (v: Awaited<ReturnType<typeof api.phoneVerify>>) => void;
+};
+
+function CodeStep({ step, onBack, onResent, onVerdict }: CodeProps) {
+  const [code, setCode] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [now, setNow] = useState(Date.now());
+  const sent = useRef(false);
+
+  // Обратный отсчёт до «Отправить ещё раз».
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  // Android Chrome умеет сам подставить код из SMS (WebOTP), если в SMS
+  // есть строка «@сайт #код» — её дописывает сервер. Не умеет — ничего.
+  useEffect(() => {
+    if (!('OTPCredential' in window)) return;
+    const abort = new AbortController();
+    navigator.credentials
+      .get({ otp: { transport: ['sms'] }, signal: abort.signal } as CredentialRequestOptions)
+      .then((cred) => {
+        const otp = (cred as { code?: string } | null)?.code;
+        if (otp) submitCode(otp);
+      })
+      .catch(() => undefined);
+    return () => abort.abort();
+    // Слушаем один раз на шаг: код в SMS для этого номера придёт один.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  async function submitCode(value: string) {
+    if (sent.current) return;
+    sent.current = true;
+    setBusy(true);
+    setError(null);
+    try {
+      onVerdict(await api.phoneVerify(step.phone, value));
+    } catch (err) {
+      setError(errorText(err));
+      setCode('');
+      setBusy(false);
+      sent.current = false;
+    }
+  }
+
+  async function resend() {
+    setError(null);
+    try {
+      const res = await api.phoneStart(step.phone);
+      onResent(res.resendIn, res.demoCode);
+    } catch (err) {
+      setError(errorText(err));
+    }
+  }
+
+  const wait = Math.max(0, Math.ceil((step.resendAt - now) / 1000));
+
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        void submitCode(code);
+      }}
+    >
+      <p className="auth-lede">
+        Код отправлен на <strong>{formatPhone(step.phone)}</strong>.{' '}
+        <button className="btn link" type="button" onClick={onBack}>
+          Изменить номер
+        </button>
+      </p>
+      {step.demoCode && (
+        <p className="auth-demo" role="status">
+          В витрине SMS не отправляются — вот ваш код: <strong>{step.demoCode}</strong>
         </p>
-
-        <form onSubmit={submit}>
-          {error && <p className="error">{error}</p>}
-
-          <label className="field">
-            <span>Имя пользователя</span>
-            <input
-              value={username}
-              onChange={(e) => setUsername(e.target.value)}
-              autoComplete="username"
-              autoCapitalize="none"
-              spellCheck={false}
-              required
-            />
-          </label>
-          {isRegister && <p className="hint">3–20 символов: латиница, цифры и _</p>}
-
-          {isRegister && (
-            <label className="field">
-              <span>Отображаемое имя</span>
-              <input
-                value={displayName}
-                onChange={(e) => setDisplayName(e.target.value)}
-                placeholder="Как вас показывать в ленте"
-                autoComplete="name"
-                maxLength={40}
-              />
-            </label>
-          )}
-
-          {isRegister && (
-            <label className="field">
-              <span>Email</span>
-              <input
-                type="email"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                autoComplete="email"
-                required
-              />
-            </label>
-          )}
-          {isRegister && <p className="hint">Понадобится, если забудете пароль</p>}
-
-          <label className="field">
-            <span>Пароль</span>
-            <input
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              autoComplete={isRegister ? 'new-password' : 'current-password'}
-              required
-            />
-          </label>
-          {isRegister && <p className="hint">Не короче 8 символов</p>}
-
-          <button className="btn block" type="submit" disabled={busy}>
-            {busy ? 'Минуту…' : isRegister ? 'Создать аккаунт' : 'Войти'}
+      )}
+      {error && <p className="error">{error}</p>}
+      <label className="field">
+        <span>Код из SMS</span>
+        <input
+          className="code-input"
+          value={code}
+          onChange={(e) => {
+            const digits = e.target.value.replace(/\D/g, '').slice(0, 6);
+            setCode(digits);
+            // Шесть цифр — отправляем сами, как в Телеграме.
+            if (digits.length === 6) void submitCode(digits);
+          }}
+          autoComplete="one-time-code"
+          inputMode="numeric"
+          pattern="\d{6}"
+          maxLength={6}
+          placeholder="••••••"
+          autoFocus
+          required
+        />
+      </label>
+      <button className="btn block" type="submit" disabled={busy || code.length !== 6}>
+        {busy ? 'Проверяю…' : 'Продолжить'}
+      </button>
+      <p className="auth-switch">
+        {wait > 0 ? (
+          `Новый код можно запросить через ${wait} с`
+        ) : (
+          <button className="btn link" type="button" onClick={() => void resend()}>
+            Отправить код ещё раз
           </button>
-        </form>
+        )}
+      </p>
+    </form>
+  );
+}
 
-        <p className="auth-switch">
-          {isRegister ? 'Уже есть аккаунт? ' : 'Ещё нет аккаунта? '}
-          <Link to={isRegister ? '/login' : '/register'}>
-            {isRegister ? 'Войти' : 'Зарегистрироваться'}
-          </Link>
-          {!isRegister && (
-            <>
-              {' · '}
-              <Link to="/forgot-password">Забыли пароль?</Link>
-            </>
+/* ─ Новый номер: логин и имя ─────────────────────────────────────────── */
+
+function SignupStep({ step, onDone }: { step: Extract<Step, { kind: 'signup' }>; onDone: (u: User) => void }) {
+  const [username, setUsername] = useState('');
+  const [displayName, setDisplayName] = useState('');
+  // Не отмечено: находиться по номеру человек решает сам, а не по умолчанию.
+  const [findable, setFindable] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      onDone((await api.phoneSignup(step.ticket, username, displayName || username, findable)).user);
+    } catch (err) {
+      setError(errorText(err));
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form onSubmit={submit}>
+      <p className="auth-lede">
+        Номер <strong>{formatPhone(step.phone)}</strong> подтверждён. Осталось придумать, как вас называть.
+      </p>
+      {error && <p className="error">{error}</p>}
+      <label className="field">
+        <span>Имя пользователя</span>
+        <input
+          value={username}
+          onChange={(e) => setUsername(e.target.value)}
+          autoComplete="username"
+          autoCapitalize="none"
+          spellCheck={false}
+          autoFocus
+          required
+        />
+      </label>
+      <p className="hint">3–20 символов: латиница, цифры и _. По нему вас найдут и упомянут через @.</p>
+      <label className="field">
+        <span>Отображаемое имя</span>
+        <input
+          value={displayName}
+          onChange={(e) => setDisplayName(e.target.value)}
+          placeholder="Как вас показывать в ленте"
+          autoComplete="name"
+          maxLength={40}
+        />
+      </label>
+      <label className="choice">
+        <input type="checkbox" checked={findable} onChange={(e) => setFindable(e.target.checked)} />
+        <span>
+          <strong>Находить меня по номеру</strong>
+          <span className="choice-hint">Кто знает ваш номер, найдёт вас в поиске. Поменять можно в настройках.</span>
+        </span>
+      </label>
+      <button className="btn block" type="submit" disabled={busy}>
+        {busy ? 'Минуту…' : 'Создать аккаунт'}
+      </button>
+    </form>
+  );
+}
+
+/* ─ Вход по QR-коду ──────────────────────────────────────────────────── */
+
+const QR_POLL_MS = 2000;
+
+/**
+ * Компьютер показывает QR-код и короткий код, телефон подтверждает. Здесь —
+ * ожидание: раз в две секунды спросить, не подтвердили ли. Код живёт две
+ * минуты; устарел — новый по кнопке.
+ */
+function QrStep({ onDone }: { onDone: (u: User) => void }) {
+  const [req, setReq] = useState<{ token: string; code: string; secret: string; until: number } | null>(null);
+  const [expired, setExpired] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [round, setRound] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    setReq(null);
+    setExpired(false);
+    setError(null);
+    api
+      .qrLoginStart()
+      .then((r) => !cancelled && setReq({ ...r, until: Date.now() + r.expiresIn * 1000 }))
+      .catch((err) => !cancelled && setError(errorText(err)));
+    return () => {
+      cancelled = true;
+    };
+  }, [round]);
+
+  useEffect(() => {
+    if (!req || expired) return;
+    const timer = window.setInterval(() => {
+      if (Date.now() > req.until) {
+        setExpired(true);
+        return;
+      }
+      api
+        .qrLoginPoll(req.token, req.secret)
+        .then((r) => {
+          if (r.status === 'approved') onDone(r.user);
+        })
+        .catch((err) => {
+          if (err instanceof ApiError && err.status === 410) setExpired(true);
+        });
+    }, QR_POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [req, expired, onDone]);
+
+  const url = req ? new URL(`${import.meta.env.BASE_URL}qr/${req.token}`, window.location.origin).href : '';
+
+  return (
+    <div className="qr-login">
+      <p className="auth-lede">
+        Откройте камеру на телефоне, где вы уже вошли в Duet, и наведите на код. Камеры нет — в настройках на
+        телефоне: «Где выполнен вход» → «Подключить устройство по коду».
+      </p>
+      {error && <p className="error">{error}</p>}
+      {req && !expired && (
+        <>
+          <QrCode text={url} label="QR-код для входа" />
+          <p className="qr-code-text" aria-label="Код для входа">
+            {req.code.slice(0, 4)}-{req.code.slice(4)}
+          </p>
+        </>
+      )}
+      {expired && (
+        <>
+          <p className="hint">Код устарел — он живёт две минуты.</p>
+          <button className="btn block" type="button" onClick={() => setRound((n) => n + 1)}>
+            Показать новый код
+          </button>
+        </>
+      )}
+    </div>
+  );
+}
+
+/* ─ Двухэтапная проверка ─────────────────────────────────────────────── */
+
+type PasswordProps = {
+  step: Extract<Step, { kind: 'password' }>;
+  onDone: (u: User) => void;
+  onTwoFactor: (ticket: string) => void;
+  onRestart: () => void;
+};
+
+function PasswordStep({ step, onDone, onTwoFactor, onRestart }: PasswordProps) {
+  const [password, setPassword] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await api.phonePassword(step.ticket, password);
+      if (res.status === 'two-factor') onTwoFactor(res.ticket);
+      else onDone(res.user);
+    } catch (err) {
+      setError(errorText(err));
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form onSubmit={submit}>
+      <p className="auth-lede">
+        Аккаунт защищён паролем — это вторая ступень после кода для <strong>{formatPhone(step.phone)}</strong>.
+      </p>
+      {error && (
+        <p className="error">
+          {error}{' '}
+          {/Вход устарел/.test(error) && (
+            <button className="btn link" type="button" onClick={onRestart}>
+              Начать заново
+            </button>
           )}
         </p>
-      </div>
-    </div>
+      )}
+      <label className="field">
+        <span>Пароль</span>
+        <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" autoFocus required />
+      </label>
+      <button className="btn block" type="submit" disabled={busy}>
+        {busy ? 'Проверяю…' : 'Войти'}
+      </button>
+    </form>
+  );
+}
+
+/* ─ Код из приложения ────────────────────────────────────────────────── */
+
+type TwoFactorProps = { ticket: string; onDone: (u: User) => void; onRestart: () => void };
+
+/**
+ * Третий шаг, если включён вход с кодом: шесть цифр из приложения — или
+ * резервный код, если телефона под рукой нет. Шестая цифра отправляет сама.
+ */
+function TwoFactorStep({ ticket, onDone, onRestart }: TwoFactorProps) {
+  const [backup, setBackup] = useState(false);
+  const [code, setCode] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [expired, setExpired] = useState(false);
+
+  async function send(value: string) {
+    setBusy(true);
+    setError(null);
+    try {
+      onDone((await api.twoFactorLogin(ticket, value)).user);
+    } catch (err) {
+      setExpired(err instanceof ApiError && err.status === 410);
+      setError(errorText(err));
+      setCode('');
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        void send(code);
+      }}
+    >
+      <p className="auth-lede">
+        {backup
+          ? 'Введите один из резервных кодов, которые вы сохранили при подключении. Каждый действует один раз.'
+          : 'Включён вход с кодом. Откройте приложение-аутентификатор и введите шесть цифр для Duet.'}
+      </p>
+      {error && (
+        <p className="error">
+          {error}{' '}
+          {expired && (
+            <button className="btn link" type="button" onClick={onRestart}>
+              Начать заново
+            </button>
+          )}
+        </p>
+      )}
+      <label className="field">
+        <span>{backup ? 'Резервный код' : 'Код из приложения'}</span>
+        <input
+          key={backup ? 'backup' : 'totp'}
+          className="code-input"
+          value={code}
+          inputMode={backup ? 'text' : 'numeric'}
+          autoComplete="one-time-code"
+          autoCapitalize="none"
+          spellCheck={false}
+          maxLength={backup ? 9 : 6}
+          disabled={expired}
+          autoFocus
+          required
+          onChange={(e) => {
+            const value = backup ? e.target.value : e.target.value.replace(/\D/g, '');
+            setCode(value);
+            if (!backup && value.length === 6 && !busy) void send(value);
+          }}
+        />
+      </label>
+      <button className="btn block" type="submit" disabled={busy || expired}>
+        {busy ? 'Проверяю…' : 'Войти'}
+      </button>
+      <p className="auth-switch">
+        <button
+          className="btn link"
+          type="button"
+          onClick={() => {
+            setBackup((v) => !v);
+            setCode('');
+            setError(null);
+          }}
+        >
+          {backup ? 'Ввести код из приложения' : 'Нет телефона под рукой? Войти резервным кодом'}
+        </button>
+      </p>
+    </form>
+  );
+}
+
+/* ─ Старый вход по логину ────────────────────────────────────────────── */
+
+function LegacyLogin({ onDone, onTwoFactor }: { onDone: (u: User) => void; onTwoFactor: (ticket: string) => void }) {
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await api.login({ username, password });
+      if (res.status === 'two-factor') onTwoFactor(res.ticket);
+      else onDone(res.user);
+    } catch (err) {
+      setError(errorText(err));
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form onSubmit={submit}>
+      <p className="auth-lede">Для аккаунтов, созданных до входа по номеру. Номер к ним можно привязать в настройках.</p>
+      {error && <p className="error">{error}</p>}
+      <label className="field">
+        <span>Имя пользователя</span>
+        <input
+          value={username}
+          onChange={(e) => setUsername(e.target.value)}
+          autoComplete="username"
+          autoCapitalize="none"
+          spellCheck={false}
+          autoFocus
+          required
+        />
+      </label>
+      <label className="field">
+        <span>Пароль</span>
+        <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" required />
+      </label>
+      <button className="btn block" type="submit" disabled={busy}>
+        {busy ? 'Минуту…' : 'Войти'}
+      </button>
+      <p className="auth-switch">
+        <Link to="/forgot-password">Забыли пароль?</Link>
+      </p>
+    </form>
   );
 }

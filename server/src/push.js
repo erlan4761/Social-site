@@ -72,7 +72,7 @@ function describe(n) {
   switch (n.kind) {
     case 'message': {
       const last = db.prepare(`
-        SELECT body, sticker, attach_kind, attach_name FROM messages
+        SELECT body, sticker, call, attach_kind, attach_name FROM messages
         WHERE from_id = ? AND to_id = ? ORDER BY id DESC LIMIT 1
       `).get(n.actor_id, n.user_id);
       return { title: who, body: last ? cut(contentLabel(last)) : 'Новое сообщение', url: `/messages/${n.actor_username}`, tag: `dm-${n.actor_id}` };
@@ -97,13 +97,39 @@ function describe(n) {
         tag: `mention-${n.message_id ?? n.id}`,
       };
     case 'chat_invite':
-      return { title: 'Хроника', body: `${who} добавил(а) вас в чат «${n.chat_title ?? ''}»`, url: `/messages/c/${n.chat_id}`, tag: `chat-${n.chat_id}` };
+      return { title: 'Duet', body: `${who} добавил(а) вас в чат «${n.chat_title ?? ''}»`, url: `/messages/c/${n.chat_id}`, tag: `chat-${n.chat_id}` };
     case 'comment':
       return { title: `${who} ответил(а) вам`, body: cut(n.comment_body ?? ''), url: `/p/${n.post_id}`, tag: `post-${n.post_id}` };
+    case 'post_mention':
+      return { title: `${who} упомянул(а) вас`, body: cut(n.comment_body ?? n.post_body ?? ''), url: `/p/${n.post_id}`, tag: `post-${n.post_id}` };
+    case 'comment_reply':
+      return { title: `${who} ответил(а) на ваш комментарий`, body: cut(n.comment_body ?? ''), url: `/p/${n.post_id}`, tag: `post-${n.post_id}` };
     case 'like':
-      return { title: 'Хроника', body: `${who} отметил(а) вашу запись`, url: `/p/${n.post_id}`, tag: `post-${n.post_id}` };
+      return { title: 'Duet', body: `${who} отметил(а) вашу запись`, url: `/p/${n.post_id}`, tag: `post-${n.post_id}` };
+    case 'repost':
+      return { title: 'Duet', body: `${who} сделал(а) репост вашей записи`, url: `/p/${n.post_id}`, tag: `post-${n.post_id}` };
+    case 'quote':
+      return { title: `${who} процитировал(а) вашу запись`, body: cut(n.post_body ?? ''), url: `/p/${n.post_id}`, tag: `post-${n.post_id}` };
     case 'follow':
-      return { title: 'Хроника', body: `${who} подписался(ась) на вас`, url: `/u/${n.actor_username}`, tag: `follow-${n.actor_id}` };
+      return { title: 'Duet', body: `${who} подписался(ась) на вас`, url: `/u/${n.actor_username}`, tag: `follow-${n.actor_id}` };
+    case 'follow_request':
+      return { title: 'Duet', body: `${who} просит подписаться на вас`, url: '/requests', tag: `follow-${n.actor_id}` };
+    case 'follow_accept':
+      return { title: 'Duet', body: `${who} принял(а) вашу заявку на подписку`, url: `/u/${n.actor_username}`, tag: `follow-${n.actor_id}` };
+    case 'new_login': {
+      let device = 'Новое устройство';
+      try {
+        device = JSON.parse(n.detail ?? '{}').device ?? device;
+      } catch {
+        // подробностей нет — хватит общего «новое устройство»
+      }
+      return {
+        title: 'Вход в аккаунт',
+        body: `${device}. Если это были не вы — завершите этот сеанс в настройках.`,
+        url: '/settings',
+        tag: `login-${n.id}`,
+      };
+    }
     default:
       return null;
   }
@@ -131,22 +157,28 @@ async function deliver(sub, payload) {
 }
 
 /** Пуш о только что созданном событии. Ошибки доставки не ломают запрос. */
-export function pushNotification(notificationId) {
+/**
+ * `silent` — сообщение отправили «без звука», как в Телеграме: уведомление
+ * приходит, но не звенит и не вибрирует (флаг `silent` у showNotification).
+ */
+export function pushNotification(notificationId, { evenIfLive = false, silent = false } = {}) {
   const n = db.prepare(`
     SELECT n.*, a.display_name AS actor_name, a.username AS actor_username,
-           g.title AS chat_title, m.body AS message_body, c.body AS comment_body
+           g.title AS chat_title, m.body AS message_body, c.body AS comment_body, pp.body AS post_body
     FROM notifications n
+    LEFT JOIN posts pp ON pp.id = n.post_id
     JOIN users a ON a.id = n.actor_id
     LEFT JOIN chats g ON g.id = n.chat_id
     LEFT JOIN chat_messages m ON m.id = n.message_id
     LEFT JOIN comments c ON c.id = n.comment_id
     WHERE n.id = ?
   `).get(notificationId);
-  if (!n || isLive(n.user_id)) return;
+  if (!n || (!evenIfLive && isLive(n.user_id))) return;
   const subs = db.prepare('SELECT * FROM push_subscriptions WHERE user_id = ?').all(n.user_id);
   if (subs.length === 0) return;
-  const payload = describe(n);
-  if (!payload) return;
+  const described = describe(n);
+  if (!described) return;
+  const payload = silent ? { ...described, silent: true } : described;
   for (const sub of subs) {
     deliver(sub, payload).catch((err) => console.warn('Пуш не доставлен:', err.message));
   }
