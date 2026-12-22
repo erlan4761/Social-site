@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { api, ApiError, type User } from '../api';
+import { LegalLinks } from '../components/LegalLinks';
 import { QrCode } from '../components/QrCode';
 import { EMPTY_PHONE, PhoneField } from '../components/PhoneField';
 import { formatPhone, toE164 } from '../phone';
@@ -161,6 +162,7 @@ export function Auth({ mode }: { mode: 'login' | 'register' }) {
             </>
           ) : null}
         </p>
+        {step.kind === 'start' && <LegalLinks />}
       </div>
     </div>
   );
@@ -405,6 +407,18 @@ function SignupStep({ step, onDone }: { step: Extract<Step, { kind: 'signup' }>;
       <button className="btn block" type="submit" disabled={busy}>
         {busy ? 'Минуту…' : 'Создать аккаунт'}
       </button>
+      {/* В новой вкладке: код уже введён, и уйти со страницы — значит начать сначала. */}
+      <p className="auth-consent">
+        Создавая аккаунт, вы принимаете{' '}
+        <Link to="/terms" target="_blank">
+          правила
+        </Link>{' '}
+        и{' '}
+        <Link to="/privacy" target="_blank">
+          политику данных
+        </Link>
+        .
+      </p>
     </form>
   );
 }

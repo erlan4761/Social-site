@@ -4,6 +4,7 @@ import { createPortal } from 'react-dom';
 import { CallProvider } from '../calls';
 import { Link, NavLink, Outlet, useLocation, useMatch, useNavigate } from 'react-router-dom';
 import { Icon, type IconName } from './Icon';
+import { LegalLinks } from './LegalLinks';
 import { Monogram } from './Monogram';
 import { SearchBox } from './SearchBox';
 import { SuggestedPeople } from './SuggestedPeople';
@@ -364,6 +365,7 @@ function ShellLayout() {
                 Исходный код
               </a>
             </p>
+            <LegalLinks className="aside-foot" />
           </aside>
         )}
 

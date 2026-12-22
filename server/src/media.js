@@ -3,6 +3,7 @@ import { mkdirSync, unlinkSync } from 'node:fs';
 import { copyFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { dataDir } from './dataDir.js';
+import { stripMetadata } from './stripMetadata.js';
 import { bad } from './validate.js';
 
 export const uploadsDir = join(dataDir, 'uploads');
@@ -61,7 +62,7 @@ export async function storeUpload(buffer, { allowedKinds, into }) {
   }
 
   const filename = `${randomUUID()}.${sig.ext}`;
-  await writeFile(join(dirFor[into], filename), buffer);
+  await writeFile(join(dirFor[into], filename), stripMetadata(buffer, sig.mime));
 
   return { filename, kind: sig.kind, mime: sig.mime };
 }

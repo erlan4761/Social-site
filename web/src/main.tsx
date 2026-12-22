@@ -4,6 +4,10 @@ import { App } from './App';
 import { initTheme } from './theme';
 import { captureInstallPrompt, registerServiceWorker } from './pwa';
 import { bootDemo } from './demo/mockApi';
+// Шрифты — свои, а не с Google: чужой сервер не узнаёт, кто открыл страницу.
+import '@fontsource-variable/golos-text/wght.css';
+import '@fontsource-variable/literata/opsz.css';
+import '@fontsource-variable/literata/opsz-italic.css';
 import './styles.css';
 
 // Inline-скрипт в index.html уже поставил data-theme до первой отрисовки;
