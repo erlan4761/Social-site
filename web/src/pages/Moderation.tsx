@@ -13,7 +13,7 @@ import { usePageTitle } from '../pageTitle';
 
 const REASONS: Record<string, string> = { spam: 'спам', abuse: 'оскорбления', adult: 'для взрослых', other: 'другое' };
 const RESOLUTIONS: Record<string, string> = { dismissed: 'оставлено', removed: 'удалено', banned: 'автор заблокирован' };
-const KINDS: Record<string, string> = { post: 'Запись', comment: 'Комментарий', user: 'Профиль' };
+const KINDS: Record<string, string> = { post: 'Запись', comment: 'Комментарий', user: 'Профиль', dating: 'Анкета' };
 
 export function Moderation() {
   usePageTitle('Жалобы');
@@ -160,7 +160,7 @@ export function Moderation() {
                     </button>
                     {s && item.targetType !== 'user' && (
                       <button className="act act-danger" type="button" disabled={busy === key} onClick={() => void decide(item, 'remove')}>
-                        Удалить {item.targetType === 'post' ? 'запись' : 'комментарий'}
+                        Удалить {item.targetType === 'post' ? 'запись' : item.targetType === 'dating' ? 'анкету' : 'комментарий'}
                       </button>
                     )}
                     {s && !s.banned && (

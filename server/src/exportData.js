@@ -2,6 +2,7 @@ import { db } from './db.js';
 import { linksOf } from './auth.js';
 import { callLabel } from './messageExtras.js';
 import { publicUrl } from './media.js';
+import { matchesOf, photosOf, profileOf } from './dating.js';
 
 /**
  * Выгрузка своих данных — всё, что человек сюда писал и настроил, одним
@@ -80,6 +81,16 @@ export function exportFor(userId) {
       .map((p) => ({ id: p.id, body: p.body, attachment: attachment('channel', p), createdAt: p.created_at, editedAt: p.edited_at ?? null })),
   }));
 
+  const d = profileOf(userId);
+  const dating = d && {
+    name: d.name, birthDate: d.birth_date, gender: d.gender, lookingFor: d.looking_for, goal: d.goal, city: d.city,
+    about: d.about, interests: JSON.parse(d.interests), createdAt: d.created_at,
+    photos: photosOf(d.id).map((p) => `/api/dating/photos/${p.id}`),
+    // Кому поставили симпатию сами — без имён: до совпадения чужая анкета не раскрывает, кто это.
+    likesSent: db.prepare("SELECT COUNT(*) AS c FROM dating_votes WHERE from_id = ? AND vote = 'like'").get(userId).c,
+    matches: matchesOf(userId).map((m) => ({ username: m.username, since: m.matched_at })),
+  };
+
   return {
     format: 'duet-export/1',
     exportedAt: new Date().toISOString(),
@@ -97,6 +108,7 @@ export function exportFor(userId) {
       links: linksOf(u.links),
     },
     privacy: { lastSeen: u.last_seen_privacy, phoneFind: u.phone_find, phoneShow: u.phone_show },
+    dating: dating ?? null,
     posts,
     scheduledPosts,
     followedTags: db.prepare('SELECT tag FROM tag_follows WHERE user_id = ? ORDER BY created_at').all(userId).map((r) => r.tag),

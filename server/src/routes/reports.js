@@ -18,6 +18,7 @@ const TARGETS = {
   post: { table: 'posts', missing: 'Пост не найден' },
   comment: { table: 'comments', missing: 'Комментарий не найден' },
   user: { table: 'users', missing: 'Пользователь не найден' },
+  dating: { table: 'dating_profiles', missing: 'Анкета не найдена' },
 };
 
 const NOTE_MAX = 300;

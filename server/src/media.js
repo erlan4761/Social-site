@@ -16,6 +16,8 @@ const dirFor = {
   // участникам. Отдаёт их routes/attachments.js, с той же проверкой доступа,
   // что и у самого сообщения.
   attachment: join(dataDir, 'attachments'),
+  // Фото анкет знакомств — тоже не для всех: отдаёт routes/dating.js.
+  dating: join(dataDir, 'dating'),
 };
 for (const dir of Object.values(dirFor)) mkdirSync(dir, { recursive: true });
 

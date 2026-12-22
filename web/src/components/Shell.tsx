@@ -95,7 +95,7 @@ function ThemeToggle({ compact = false }: { compact?: boolean }) {
 /* ─ Карточка пользователя с меню ──────────────────────────────────────
    Esc и клик мимо закрывают, фокус возвращается на кнопку — то же
    поведение, что у модалок проекта. */
-function UserMenu({ withTheme, variant }: { withTheme: boolean; variant: 'card' | 'button' }) {
+function UserMenu({ withTheme, withBookmarks = false, variant }: { withTheme: boolean; withBookmarks?: boolean; variant: 'card' | 'button' }) {
   const { user, logout } = useSession();
   const navigate = useNavigate();
   const [open, setOpen] = useState(false);
@@ -162,6 +162,12 @@ function UserMenu({ withTheme, variant }: { withTheme: boolean; variant: 'card' 
             <Icon name="user" />
             Мой профиль
           </Link>
+          {withBookmarks && (
+            <Link className="usermenu-row" role="menuitem" to="/bookmarks" onClick={() => setOpen(false)}>
+              <Icon name="bookmark" />
+              Закладки
+            </Link>
+          )}
           <Link className="usermenu-row" role="menuitem" to="/settings" onClick={() => setOpen(false)}>
             <Icon name="settings" />
             Настройки
@@ -209,7 +215,7 @@ export function Shell() {
 }
 
 function ShellLayout() {
-  const { user, unreadTotal, notifUnread } = useSession();
+  const { user, unreadTotal, notifUnread, datingCount } = useSession();
   const wide = useMedia(WIDE);
   const phone = useMedia(PHONE);
   const [asideSlot, setAsideSlot] = useState<HTMLElement | null>(null);
@@ -226,7 +232,9 @@ function ShellLayout() {
 
   const items: NavItem[] = [
     { to: '/', end: true, label: 'Лента', icon: 'feed' },
-    { to: '/bookmarks', label: 'Закладки', icon: 'bookmark' },
+    { to: '/dating', label: 'Знакомства', icon: 'heart', badge: datingCount, badgeHint: 'новых' },
+    // На телефоне в таб-баре пять мест — закладки живут в меню пользователя.
+    ...(phone ? [] : [{ to: '/bookmarks', label: 'Закладки', icon: 'bookmark' as const }]),
     {
       to: '/messages',
       label: 'Сообщения',
@@ -267,7 +275,7 @@ function ShellLayout() {
             </div>
             {/* На телефоне тема живёт в меню: в шапке ей место уступает поиск. */}
             {!phone && <ThemeToggle compact />}
-            <UserMenu withTheme={phone} variant="button" />
+            <UserMenu withTheme={phone} withBookmarks={phone} variant="button" />
           </header>
         )}
 

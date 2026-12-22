@@ -1,4 +1,5 @@
 import { registerBlob } from '../blobs';
+import { datingAccount, datingPerson } from './dating';
 import { type BlockedUser, type ReportReason, type ReportTargetType } from '../../api';
 import { type DbUser, db, tick, fail } from '../store';
 import { byId, byName, requireMe, author, blockedPair, hidden, canSeeAuthor } from '../model/people';
@@ -303,7 +304,7 @@ export const peopleApi = {
   }) => {
     const u = requireMe()!;
 
-    const types: ReportTargetType[] = ['post', 'comment', 'user'];
+    const types: ReportTargetType[] = ['post', 'comment', 'user', 'dating'];
     if (!types.includes(input.targetType)) fail(400, 'Неизвестный тип объекта жалобы');
 
     const targetId = Number(input.targetId);
@@ -317,6 +318,7 @@ export const peopleApi = {
 
     if (input.targetType === 'post' && !db.posts.some((p) => p.id === targetId)) fail(404, 'Пост не найден');
     if (input.targetType === 'comment' && !db.comments.some((c) => c.id === targetId)) fail(404, 'Комментарий не найден');
+    if (input.targetType === 'dating' && !(datingPerson(targetId) && datingAccount(targetId))) fail(404, 'Анкета не найдена');
     if (input.targetType === 'user') {
       if (!byId(targetId)) fail(404, 'Пользователь не найден');
       if (targetId === u.id) fail(400, 'Нельзя пожаловаться на себя');

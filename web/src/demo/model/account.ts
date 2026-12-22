@@ -45,6 +45,9 @@ export function dropUser(uid: number) {
     (kind === 'dm' && target === uid) || (kind === 'chat' && goneChats.has(target)) || (kind === 'channel' && goneChannels.has(target));
 
   db.users = db.users.filter((x) => x.id !== uid);
+  db.dating.profiles = db.dating.profiles.filter((x) => x.userId !== uid);
+  db.dating.votes = db.dating.votes.filter((x) => x.userId !== uid);
+  db.dating.matches = db.dating.matches.filter((x) => x.userId !== uid);
   db.posts = db.posts.filter((x) => !gonePosts.has(x.id));
   db.comments = db.comments.filter((x) => x.authorId !== uid && !gonePosts.has(x.postId));
   db.likes = db.likes.filter((x) => x.userId !== uid && !gonePosts.has(x.postId));

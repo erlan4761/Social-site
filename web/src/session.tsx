@@ -17,6 +17,8 @@ type Session = {
   messageUnread: number;
   chatUnread: number;
   notifUnread: number;
+  /** Знакомства: ждут ответа и новые совпадения. */
+  datingCount: number;
   setUser: (user: User | null) => void;
   /** Непрочитанные личные сообщения. Имя оставлено прежним ради существующих
    *  вызовов из `Messages` и `Thread`, которые как раз это число и приносят. */
@@ -107,6 +109,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       messageUnread: badges.messages,
       chatUnread: badges.chats,
       notifUnread: badges.notifications,
+      datingCount: badges.dating ?? 0,
       setUser,
       setUnreadTotal,
       setNotifUnread,

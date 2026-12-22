@@ -6,6 +6,7 @@ import { openSession } from './model/account';
 /** Засев витрины: люди, записи, переписки, группа, каналы — состояние на момент открытия. */
 
 export function seed() {
+  db.dating = { profiles: [], votes: [], matches: [], removed: [] };
   db.users = [];
   db.posts = [];
   db.comments = [];

@@ -17,6 +17,8 @@ type Props = {
   targetId: number;
   /** О чём жалоба, человеческим языком: «Запись @boris». */
   subject: string;
+  /** Жалоба принята: экран может убрать предмет с глаз. */
+  onSent?: () => void;
   onClose: () => void;
 };
 
@@ -28,7 +30,7 @@ type Props = {
  * модального окна стоила бы ловушки фокуса и обработчиков клавиатуры — при
  * нулевом выигрыше.
  */
-export function ReportDialog({ targetType, targetId, subject, onClose }: Props) {
+export function ReportDialog({ targetType, targetId, subject, onSent, onClose }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const group = useId();
 
@@ -80,6 +82,7 @@ export function ReportDialog({ targetType, targetId, subject, onClose }: Props) 
         note: note.trim() || undefined,
       });
       setSent(res.alreadyReported ? 'again' : 'new');
+      onSent?.();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Не удалось отправить жалобу');
     } finally {

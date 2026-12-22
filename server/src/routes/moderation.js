@@ -4,6 +4,7 @@ import { requireAuth } from '../auth.js';
 import { deleteUpload, publicUrl } from '../media.js';
 import { galleryPaths } from './posts.js';
 import { dropDeadStreams } from '../live.js';
+import { card, deleteDatingProfile } from '../dating.js';
 import * as v from '../validate.js';
 
 /**
@@ -25,7 +26,7 @@ router.use((req, res, next) => {
 });
 
 const ACTIONS = ['dismiss', 'remove', 'ban'];
-const TYPES = ['post', 'comment', 'user'];
+const TYPES = ['post', 'comment', 'user', 'dating'];
 
 const author = (row) => (row ? { id: row.id, username: row.username, displayName: row.display_name, avatarUrl: publicUrl('avatar', row.avatar_path) } : null);
 const userRow = (id) => db.prepare('SELECT id, username, display_name, avatar_path, banned_at, moderator FROM users WHERE id = ?').get(id);
@@ -43,6 +44,12 @@ function subject(type, id) {
     if (!c) return null;
     const a = userRow(c.author_id);
     return { authorId: c.author_id, author: author(a), text: c.body, createdAt: c.created_at, postId: c.post_id, banned: Boolean(a?.banned_at) };
+  }
+  if (type === 'dating') {
+    const p = db.prepare('SELECT * FROM dating_profiles WHERE id = ?').get(id);
+    if (!p) return null;
+    const a = userRow(p.user_id);
+    return { authorId: p.user_id, author: author(a), text: [`${p.name}, ${p.city}`, p.about].filter(Boolean).join('\n'), createdAt: p.created_at, media: card(p).photos[0]?.url ?? null, banned: Boolean(a?.banned_at) };
   }
   const u = db.prepare('SELECT id, username, display_name, avatar_path, bio, created_at, banned_at FROM users WHERE id = ?').get(id);
   if (!u) return null;
@@ -113,6 +120,8 @@ router.post('/resolve', (req, res, next) => {
         const gallery = galleryPaths([targetId]);
         db.prepare('DELETE FROM posts WHERE id = ?').run(targetId);
         for (const path of new Set([post.media_path, ...gallery])) deleteUpload('media', path);
+      } else if (targetType === 'dating') {
+        deleteDatingProfile(s.authorId);
       } else {
         db.prepare('DELETE FROM comments WHERE id = ?').run(targetId);
       }

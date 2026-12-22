@@ -6,6 +6,7 @@ import {
 } from '../auth.js';
 import { dropAttachment } from '../messageExtras.js';
 import { deleteUpload } from '../media.js';
+import { datingFiles } from '../dating.js';
 import { dropPrefs } from '../prefs.js';
 import { dropDrafts } from '../drafts.js';
 import { heirOf } from '../chatRoles.js';
@@ -361,6 +362,7 @@ const paths = (sql, ...params) => db.prepare(sql).all(...params).map((r) => r.p)
  * - файлы на диске — после COMMIT, когда строк уже точно нет.
  */
 function deleteAccount(me) {
+  const dating = datingFiles(me);
   const files = {
     avatar: paths('SELECT avatar_path AS p FROM users WHERE id = ?', me),
     media: [
@@ -426,6 +428,7 @@ function deleteAccount(me) {
     throw err;
   }
 
+  dating.forEach((p) => deleteUpload('dating', p));
   files.avatar.forEach((p) => deleteUpload('avatar', p));
   new Set(files.media).forEach((p) => deleteUpload('media', p));
   files.attachment.forEach(dropAttachment);

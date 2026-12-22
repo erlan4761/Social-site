@@ -5559,5 +5559,92 @@ check('без просмотров — вовлечённость не счит�
   check('место съёмки не доехало до сохранённого файла', posted.status === 201 && saved[0] === 0xff && !saved.includes(place), `${posted.status}`);
 }
 
+/* ─ Знакомства ─ */
+{
+  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(16)]);
+  const send = (who, path, method, data) => who(`/dating${path}`, { method, body: data === undefined ? undefined : JSON.stringify(data) });
+  const addPhoto = (who) => {
+    const form = new FormData();
+    form.append('photo', new Blob([png], { type: 'image/png' }), 'me.png');
+    return who('/dating/photos', { method: 'POST', body: form });
+  };
+  const year = new Date().getFullYear();
+  const city = `Город ${stamp}`;
+  const base = { birthDate: `${year - 30}-01-01`, city, goal: 'dating', about: 'Привет', interests: ['Кино', 'горы'] };
+  const [dA, dB, dC, dK] = [makeClient(), makeClient(), makeClient(), makeClient()];
+  const names = ['da', 'db', 'dc', 'dk'].map((x) => `${x}_${stamp}`);
+  for (const [i, who] of [dA, dB, dC, dK].entries()) await legacySignUp(who, names[i], 'Человек');
+
+  r = await send(dA, '/people', 'GET');
+  check('знакомства: без анкеты подбора нет', r.status === 409, `${r.status}`);
+  r = await send(dA, '/me', 'PUT', { ...base, name: 'Рано', gender: 'm', lookingFor: 'f', birthDate: `${year - 17}-01-01` });
+  check('младше 18 — отказ', r.status === 400 && /18/.test(r.body.error), JSON.stringify(r.body));
+  r = await send(dA, '/me', 'PUT', { ...base, name: 'Антон', gender: 'm', lookingFor: 'f' });
+  check('анкета создана: возраст посчитан, интересы строчными', r.status === 201 && r.body.profile.age >= 29 && r.body.profile.interests[0] === 'кино', JSON.stringify(r.body));
+  r = await send(dA, '/people', 'GET');
+  check('без фото подбора нет', r.status === 409, `${r.status}`);
+  r = await addPhoto(dA);
+  const photoA = r.body.profile?.photos?.[0];
+  check('фото добавлено', r.status === 201 && Boolean(photoA), JSON.stringify(r.body));
+  await send(dB, '/me', 'PUT', { ...base, name: 'Белла', gender: 'f', lookingFor: 'm' });
+  await addPhoto(dB);
+  await send(dC, '/me', 'PUT', { ...base, name: 'Вера', gender: 'f', lookingFor: 'f' });
+  await addPhoto(dC);
+
+  const raw = (who, url) => who(url.replace(/^\/api/, ''));
+  const seen = await raw(dB, photoA.url);
+  const hiddenPhoto = await raw(dK, photoA.url);
+  check('фото анкеты: другой анкете — да, человеку без анкеты — 404', seen.status === 200 && hiddenPhoto.status === 404, `${seen.status} ${hiddenPhoto.status}`);
+
+  r = await send(dA, '/settings', 'PUT', { sameCity: true });
+  r = await send(dA, '/people', 'GET');
+  const bella = r.body.people?.find((x) => x.name === 'Белла');
+  check('подбор взаимный: кто ищет не меня, тех нет', r.body.people?.length === 1 && Boolean(bella), JSON.stringify(r.body));
+  check('до совпадения логина в анкете нет', !JSON.stringify(r.body).includes(names[1]) && !('birthDate' in (bella ?? {})));
+
+  await dA(`/users/${names[1]}/follow`, { method: 'PUT' });
+  r = await send(dA, '/people', 'GET');
+  check('знакомых по соцсети не показываем', r.body.people?.length === 0, JSON.stringify(r.body));
+  await dA(`/users/${names[1]}/follow`, { method: 'DELETE' });
+
+  await send(dA, '/vote', 'POST', { id: bella.id, like: false });
+  r = await send(dA, '/vote', 'DELETE');
+  check('пропущенного можно вернуть', r.body.person?.id === bella.id, JSON.stringify(r.body));
+  r = await send(dA, '/vote', 'POST', { id: bella.id, like: true });
+  check('симпатия без ответа — ещё не совпадение', r.status === 200 && r.body.match === null, JSON.stringify(r.body));
+  r = await dB('/badges');
+  check('у второй — число у раздела', r.body.dating === 1, JSON.stringify(r.body));
+  r = await send(dB, '/likes', 'GET');
+  const anton = r.body.people?.[0];
+  check('«Вы понравились»: анкета без логина', anton?.name === 'Антон' && !JSON.stringify(r.body).includes(names[0]), JSON.stringify(r.body));
+  r = await send(dB, '/vote', 'POST', { id: anton.id, like: true });
+  check('взаимно — совпадение, теперь с логином', r.body.match?.username === names[0], JSON.stringify(r.body));
+  r = await dA('/notifications');
+  check('первому — событие о совпадении', r.body.notifications.some((n) => n.kind === 'dating_match' && n.actor.username === names[1]));
+  r = await send(dA, '/matches', 'GET');
+  const pair = r.body.matches?.[0];
+  check('совпадение в списке, новое', pair?.username === names[1] && pair.isNew === true, JSON.stringify(r.body));
+  await send(dA, '/matches/seen', 'POST');
+  r = await dA('/badges');
+  check('посмотрел — число ушло', r.body.dating === 0, JSON.stringify(r.body));
+  r = await dA('/account/export');
+  check('анкета есть в выгрузке', r.body.dating?.name === 'Антон' && r.body.dating.matches[0]?.username === names[1], JSON.stringify(r.body.dating));
+
+  r = await send(dC, `/matches/${pair.matchId}`, 'DELETE');
+  const foreign = r.status;
+  r = await send(dB, `/matches/${pair.matchId}`, 'DELETE');
+  const after = await send(dA, '/people', 'GET');
+  check('чужое совпадение не разорвать; своё — и больше не показываем', foreign === 404 && r.status === 200 && after.body.people.length === 0, `${foreign} ${r.status} ${JSON.stringify(after.body)}`);
+
+  r = await dA('/reports', { method: 'POST', body: JSON.stringify({ targetType: 'dating', targetId: bella.id, reason: 'spam' }) });
+  check('на анкету можно пожаловаться', r.status === 201, `${r.status}`);
+  await send(dA, '/settings', 'PUT', { paused: true });
+  r = await send(dA, '/people', 'GET');
+  check('на паузе подбора нет', r.status === 409, `${r.status}`);
+  r = await send(dA, '/me', 'DELETE');
+  const gone = await raw(dB, photoA.url);
+  check('анкета удалена вместе с фото', r.status === 200 && gone.status === 404 && (await send(dA, '/me', 'GET')).body.profile === null, `${r.status} ${gone.status}`);
+}
+
 console.log(`\n${pass} ok, ${fail} fail\n`);
 process.exit(fail ? 1 : 0);

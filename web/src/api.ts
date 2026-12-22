@@ -452,6 +452,8 @@ export type NotificationKind =
   /** Упомянули через @ в группе — приходит и из приглушённого чата. */
   | 'mention'
   /** В аккаунт вошли с другого устройства. Автор события — сам человек. */
+  /** Взаимная симпатия в знакомствах. */
+  | 'dating_match'
   | 'new_login';
 
 /** Обрезанный сервером кусок текста поста или комментария — 80 символов. */
@@ -474,12 +476,48 @@ export type Notification = {
 };
 
 /** Три счётчика одним запросом — иначе оболочка опрашивала бы три эндпоинта. */
-export type Badges = { messages: number; chats: number; channels: number; notifications: number };
+/** `dating` — ждут ответа и новые совпадения в знакомствах. */
+export type Badges = { messages: number; chats: number; channels: number; notifications: number; dating?: number };
+
+export type DatingGoal = 'relationship' | 'dating' | 'friends' | 'unsure';
+export type DatingWant = 'm' | 'f' | 'any';
+export type DatingPhoto = { id: number; url: string };
+
+/** Анкета глазами другого человека: ни логина, ни даты рождения. */
+export type DatingCard = {
+  id: number;
+  name: string;
+  age: number;
+  gender: 'm' | 'f';
+  city: string;
+  goal: DatingGoal;
+  about: string;
+  interests: string[];
+  photos: DatingPhoto[];
+};
+
+/** Кого показывать мне и кому — меня. */
+export type DatingSettings = {
+  ageMin: number;
+  ageMax: number;
+  sameCity: boolean;
+  /** Не показывать тем, с кем есть подписка в соцсети. */
+  hideKnown: boolean;
+  paused: boolean;
+};
+
+export type DatingProfile = DatingCard & DatingSettings & { birthDate: string; lookingFor: DatingWant };
+
+/** Дату рождения и пол сервер принимает только при создании. */
+export type DatingForm = Pick<DatingProfile, 'name' | 'birthDate' | 'gender' | 'lookingFor' | 'goal' | 'city' | 'about' | 'interests'>;
+
+/** Совпадение: теперь известно, кто это в соцсети. */
+export type DatingMatch = DatingCard & { matchId: number; username: string; matchedAt: string; isNew: boolean };
 
 /** Список заблокированных — те же поля, что у автора поста. */
 export type BlockedUser = Author;
 
-export type ReportTargetType = 'post' | 'comment' | 'user';
+export type ReportTargetType = 'post' | 'comment' | 'user' | 'dating';
 export type ReportReason = 'spam' | 'abuse' | 'adult' | 'other';
 
 export type ModerationAction = 'dismiss' | 'remove' | 'ban';
@@ -950,6 +988,43 @@ const realApi = {
 
   /** Три счётчика одним запросом. Требует входа: анониму отвечает 401. */
   badges: () => request<Badges>('/badges'),
+
+  // ─ Знакомства ───────────────────────────────────────────────────────
+  datingMe: () => request<{ profile: DatingProfile | null }>('/dating/me'),
+
+  saveDating: (form: DatingForm) => request<{ profile: DatingProfile }>('/dating/me', { method: 'PUT', body: body(form) }),
+
+  saveDatingSettings: (settings: Partial<DatingSettings>) =>
+    request<{ profile: DatingProfile }>('/dating/settings', { method: 'PUT', body: body(settings) }),
+
+  /** Анкета, фото, симпатии и совпадения; переписки остаются. */
+  deleteDating: () => request<{ ok: true }>('/dating/me', { method: 'DELETE' }),
+
+  addDatingPhoto: (file: Blob) => {
+    const form = new FormData();
+    form.append('photo', file);
+    return request<{ profile: DatingProfile }>('/dating/photos', { method: 'POST', body: form });
+  },
+
+  removeDatingPhoto: (id: number) => request<{ profile: DatingProfile }>(`/dating/photos/${id}`, { method: 'DELETE' }),
+
+  mainDatingPhoto: (id: number) => request<{ profile: DatingProfile }>(`/dating/photos/${id}/main`, { method: 'PUT' }),
+
+  datingPeople: () => request<{ people: DatingCard[] }>('/dating/people'),
+
+  datingLikes: () => request<{ people: DatingCard[] }>('/dating/likes'),
+
+  datingVote: (id: number, like: boolean) =>
+    request<{ match: (DatingCard & { username: string }) | null }>('/dating/vote', { method: 'POST', body: body({ id, like }) }),
+
+  /** Вернуть последнего пропущенного. */
+  undoDatingVote: () => request<{ person: DatingCard | null }>('/dating/vote', { method: 'DELETE' }),
+
+  datingMatches: () => request<{ matches: DatingMatch[] }>('/dating/matches'),
+
+  seeDatingMatches: () => request<{ ok: true }>('/dating/matches/seen', { method: 'POST' }),
+
+  endDatingMatch: (matchId: number) => request<{ ok: true }>(`/dating/matches/${matchId}`, { method: 'DELETE' }),
 
   /** Один пост — уведомление о лайке или ответе должно вести на предмет разговора. */
   post: (id: number) => request<{ post: Post }>(`/posts/${id}`),
