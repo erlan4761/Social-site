@@ -23,11 +23,25 @@ const show = (p: Post, onPatch = vi.fn()) => {
   return onPatch;
 };
 
+/** Редкие действия живут в меню «Ещё»: открыть его и нажать нужное. */
+const openMenu = () => {
+  const more = screen.queryByRole('button', { name: 'Действия с записью' });
+  if (more && !screen.queryByRole('menu')) fireEvent.click(more);
+};
+const menuItem = (name: string) => {
+  openMenu();
+  return screen.getByRole('menuitem', { name });
+};
+const menuLabels = () => {
+  openMenu();
+  return screen.queryAllByRole('menuitem').map((x) => x.textContent);
+};
+
 describe('правка записи', () => {
   it('своя свежая — «Изменить», правка на месте, «Сохранить» отправляет и обновляет', async () => {
     const update = vi.spyOn(api, 'updatePost').mockResolvedValue({ post: post({ body: 'Проявил две плёнки', editedAt: new Date().toISOString() }) });
     const onPatch = show(post());
-    fireEvent.click(screen.getByRole('button', { name: 'Изменить' }));
+    fireEvent.click(menuItem('Изменить'));
     const field = screen.getByLabelText('Текст записи');
     expect(field).toHaveValue('Проявил плёнку');
     fireEvent.change(field, { target: { value: 'Проявил две плёнки' } });
@@ -43,7 +57,7 @@ describe('правка записи', () => {
     const update = vi.spyOn(api, 'updatePost');
     update.mockClear();
     show(post());
-    fireEvent.click(screen.getByRole('button', { name: 'Изменить' }));
+    fireEvent.click(menuItem('Изменить'));
     fireEvent.change(screen.getByLabelText('Текст записи'), { target: { value: '   ' } });
     expect(screen.getByRole('button', { name: 'Сохранить' })).toBeDisabled();
     fireEvent.keyDown(screen.getByLabelText('Текст записи'), { key: 'Escape' });
@@ -53,13 +67,13 @@ describe('правка записи', () => {
 
   it('старше двух суток и чужая — без «Изменить»; изменённая — с пометкой', () => {
     show(post({ createdAt: new Date(Date.now() - 49 * 3_600_000).toISOString(), editedAt: new Date().toISOString() }));
-    expect(screen.queryByRole('button', { name: 'Изменить' })).toBeNull();
+    expect(menuLabels()).not.toContain('Изменить');
     expect(screen.getByText('изменено')).toBeInTheDocument();
   });
 
   it('чужая запись — без «Изменить»', () => {
     show(post({ author: { id: 2, username: 'nina', displayName: 'Нина', avatarUrl: null } }));
-    expect(screen.queryByRole('button', { name: 'Изменить' })).toBeNull();
+    expect(menuLabels()).not.toContain('Изменить');
   });
 });
 
@@ -82,7 +96,7 @@ describe('репосты и цитаты', () => {
     const onPatch = mount(post({ id: 20, body: '', author: nina, shared: { kind: 'repost', post: original } }));
     expect(screen.getByText('Ночная съёмка')).toBeInTheDocument();
     expect(screen.getByRole('link', { name: 'Нина' })).toHaveAttribute('href', '/u/nina');
-    expect(screen.queryByRole('button', { name: 'Удалить' })).toBeNull();
+    expect(menuLabels()).not.toContain('Удалить');
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Отметить запись' }));
     });
@@ -148,21 +162,23 @@ describe('закреплённая запись', () => {
   it('своя — «Закрепить»: запрос и флаг; закреплённая — «Открепить»', async () => {
     const pin = vi.spyOn(api, 'setPin').mockResolvedValue({ pinned: true });
     const onPatch = show(post());
+    const pinItem = menuItem('Закрепить');
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Закрепить' }));
+      fireEvent.click(pinItem);
     });
     expect(pin).toHaveBeenCalledWith(5, true);
     expect(onPatch).toHaveBeenCalledWith(5, { pinned: true });
     cleanup();
     show(post({ pinned: true }));
-    expect(screen.getByRole('button', { name: 'Открепить' })).toBeInTheDocument();
+    expect(menuLabels()).toContain('Открепить');
   });
 
   it('отказ сервера — флаг возвращается, ошибка видна', async () => {
     vi.spyOn(api, 'setPin').mockRejectedValue(new ApiError(400, 'Репост не закрепить — закрепите свою запись'));
     const onPatch = show(post());
+    const pinItem = menuItem('Закрепить');
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Закрепить' }));
+      fireEvent.click(pinItem);
     });
     expect(onPatch).toHaveBeenLastCalledWith(5, { pinned: false });
     expect(screen.getByText(/Репост не закрепить/)).toBeInTheDocument();
@@ -170,7 +186,7 @@ describe('закреплённая запись', () => {
 
   it('чужая — без «Закрепить»; наверху профиля — пометка', () => {
     show(post({ author: { id: 2, username: 'nina', displayName: 'Нина', avatarUrl: null } }));
-    expect(screen.queryByRole('button', { name: 'Закрепить' })).toBeNull();
+    expect(menuLabels()).not.toContain('Закрепить');
     cleanup();
     render(
       <MemoryRouter>
@@ -194,14 +210,14 @@ describe('ветки записей', () => {
   it('в ветке — «Ветка: 2 из 3» ссылкой на первую; у не последней нет «Продолжить»', () => {
     show(post({ thread: { rootId: 3, position: 2, length: 3, prevId: 3, nextId: 7 } }));
     expect(screen.getByRole('link', { name: 'Ветка: 2 из 3' })).toHaveAttribute('href', '/p/3');
-    expect(screen.queryByRole('button', { name: 'Продолжить' })).toBeNull();
+    expect(menuLabels()).not.toContain('Продолжить');
   });
 
   it('«Продолжить» — окно с предыдущей, запрос с continues, запись становится веткой', async () => {
     const next = post({ id: 6, body: 'Дальше', thread: { rootId: 5, position: 2, length: 2, prevId: 5, nextId: null } });
     const create = vi.spyOn(api, 'createPost').mockResolvedValue({ post: next });
     const onPatch = show(post());
-    fireEvent.click(screen.getByRole('button', { name: 'Продолжить' }));
+    fireEvent.click(menuItem('Продолжить'));
     expect(screen.getByRole('dialog', { name: 'Продолжить ветку' })).toHaveTextContent('Проявил плёнку');
     fireEvent.change(screen.getByLabelText('Следующая запись ветки'), { target: { value: 'Дальше' } });
     await act(async () => {
@@ -213,6 +229,6 @@ describe('ветки записей', () => {
 
   it('чужая запись — без «Продолжить»', () => {
     show(post({ author: { id: 2, username: 'nina', displayName: 'Нина', avatarUrl: null } }));
-    expect(screen.queryByRole('button', { name: 'Продолжить' })).toBeNull();
+    expect(menuLabels()).not.toContain('Продолжить');
   });
 });

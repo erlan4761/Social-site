@@ -129,7 +129,7 @@ export function Composer({ onPublished, onScheduled }: { onPublished: (post: Pos
   }
 
   return (
-    <div className="rail-row composer">
+    <div className="rail-row post-composer">
       <Monogram username={user.username} displayName={user.displayName} avatarUrl={user.avatarUrl} />
       <form
         onSubmit={(e) => {

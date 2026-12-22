@@ -46,8 +46,10 @@
 .rail.single::before { display: none; }
 .rail.single .rail-row { padding-bottom: 0; }
 
+/* Класс свой, не .composer: тот — поле ввода мессенджера, и правила
+   мессенджера, загруженные позже, складывали бы этот блок в строку. */
 /* ─ Композер ──────────────────────────────────────────────────────────── */
-.composer textarea {
+.post-composer textarea {
   width: 100%;
   border: 0;
   border-bottom: 1px solid var(--line-strong);
@@ -62,8 +64,8 @@
   field-sizing: content;
 }
 
-.composer textarea::placeholder { color: var(--ink-3); }
-.composer textarea:focus { outline: none; border-bottom-color: var(--accent); }
+.post-composer textarea::placeholder { color: var(--ink-3); }
+.post-composer textarea:focus { outline: none; border-bottom-color: var(--accent); }
 
 .composer-foot {
   display: flex;
@@ -74,7 +76,11 @@
 }
 
 /* ─ Прикреплённый файл в композере ────────────────────────────────────── */
-.attach-btn { margin-right: auto; }
+/* Скрепка и «позже» — рядом слева; к правому краю уходит только «Опубликовать». */
+.post-composer .composer-foot { justify-content: flex-start; }
+.post-composer .composer-foot .btn { margin-left: auto; }
+.post-composer .composer-foot .counter { margin-left: auto; }
+.post-composer .composer-foot .counter + .btn { margin-left: 0; }
 
 .attach-preview {
   margin-top: 0.875rem;
@@ -585,7 +591,7 @@ a.post-quote:focus-visible { outline: 3px solid var(--accent); outline-offset: 2
 }
 .suggest-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--s-3); margin-bottom: var(--s-2); }
 .suggest-title { margin: 0; font-size: var(--t-body); font-weight: 600; }
-.suggest-plain { margin-top: var(--s-6); }
+.suggest-plain { margin: var(--s-6) 0; }
 .suggest-plain .suggest-title { font-size: inherit; }
 
 /* Просмотры — тихое число с глазом в конце ряда действий: не кнопка. */
@@ -634,3 +640,8 @@ a.post-quote:focus-visible { outline: 3px solid var(--accent); outline-offset: 2
 .stats-bar[data-empty] { background: var(--line-strong); }
 .stats-day { font-size: 0.6875rem; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: clip; max-width: 100%; }
 @media (max-width: 30rem) { .stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+/* Телефон: ряд действий помещается в строку вместе со счётчиком просмотров. */
+@media (max-width: 46rem) {
+  .post-actions { column-gap: 0.8125rem; }
+}

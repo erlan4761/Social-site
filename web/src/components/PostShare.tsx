@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import { api, ApiError, type Post } from '../api';
 import { timeAgo } from '../time';
@@ -21,16 +22,10 @@ export function Repeat() {
   );
 }
 
-type MenuProps = {
-  at: { x: number; y: number };
-  reposted: boolean;
-  onRepost: () => void;
-  onQuote: () => void;
-  onClose: () => void;
-};
+type PopupProps = { at: { x: number; y: number }; label: string; onClose: () => void; children: ReactNode };
 
-/** Меню под кнопкой репоста: сделать (или отменить) репост и процитировать. */
-export function RepostMenu({ at, reposted, onRepost, onQuote, onClose }: MenuProps) {
+/** Всплывающее меню под кнопкой записи: не вылезает за окно, закрывается по Esc и щелчку мимо. */
+export function PopupMenu({ at, label, onClose, children }: PopupProps) {
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ left: at.x, top: at.y });
 
@@ -59,18 +54,33 @@ export function RepostMenu({ at, reposted, onRepost, onQuote, onClose }: MenuPro
   }, [onClose]);
 
   return (
-    <div className="msg-menu" ref={ref} role="menu" aria-label="Поделиться записью" style={{ left: pos.left, top: pos.top }}>
-      <div className="msg-menu-list">
-        <button className="msg-menu-item" type="button" role="menuitem" onClick={onRepost}>
-          <Repeat />
-          {reposted ? 'Отменить репост' : 'Сделать репост'}
-        </button>
-        <button className="msg-menu-item" type="button" role="menuitem" onClick={onQuote}>
-          <span className="quote-mark" aria-hidden="true">«»</span>
-          Цитировать
-        </button>
-      </div>
+    <div className="msg-menu" ref={ref} role="menu" aria-label={label} style={{ left: pos.left, top: pos.top }}>
+      <div className="msg-menu-list">{children}</div>
     </div>
+  );
+}
+
+type MenuProps = {
+  at: { x: number; y: number };
+  reposted: boolean;
+  onRepost: () => void;
+  onQuote: () => void;
+  onClose: () => void;
+};
+
+/** Меню под кнопкой репоста: сделать (или отменить) репост и процитировать. */
+export function RepostMenu({ at, reposted, onRepost, onQuote, onClose }: MenuProps) {
+  return (
+    <PopupMenu at={at} label="Поделиться записью" onClose={onClose}>
+      <button className="msg-menu-item" type="button" role="menuitem" onClick={onRepost}>
+        <Repeat />
+        {reposted ? 'Отменить репост' : 'Сделать репост'}
+      </button>
+      <button className="msg-menu-item" type="button" role="menuitem" onClick={onQuote}>
+        <span className="quote-mark" aria-hidden="true">«»</span>
+        Цитировать
+      </button>
+    </PopupMenu>
   );
 }
 

@@ -7,9 +7,9 @@ import { fullDate, plural, timeAgo } from '../time';
 import { CommentThread } from './CommentThread';
 import { PostText } from './PostText';
 import { PostGallery } from './PostGallery';
-import { QuoteCard, QuoteDialog, Repeat, RepostMenu } from './PostShare';
+import { QuoteCard, PopupMenu, QuoteDialog, Repeat, RepostMenu } from './PostShare';
 import { Monogram } from './Monogram';
-import { Icon } from './Icon';
+import { Icon, type IconName } from './Icon';
 import { useViewTracker } from '../postViews';
 import { ContinueDialog } from './ContinueDialog';
 import { PostStatsDialog } from './PostStatsDialog';
@@ -135,6 +135,8 @@ function PostCard({ post, fresh, canDelete, openThread = false, highlight, onDel
   const [editError, setEditError] = useState<string | null>(null);
   /** Меню «репост / цитировать» — где открыть; null — закрыто. */
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  /** Меню «Ещё»: правка, закрепление, ветка, удаление, жалоба. */
+  const [more, setMore] = useState<{ x: number; y: number } | null>(null);
   const [quoting, setQuoting] = useState(false);
   /** id опубликованной цитаты — когда ленты, куда её положить, рядом нет. */
   const [quoted, setQuoted] = useState<number | null>(null);
@@ -156,6 +158,25 @@ function PostCard({ post, fresh, canDelete, openThread = false, highlight, onDel
   const profile = `/u/${author.username}`;
   // На свою запись жаловаться некому: сервер такую жалобу и не примет.
   const canReport = Boolean(user) && user?.id !== author.id;
+
+  const hasMore = canEdit || canPin || canContinue || canDelete || canReport;
+
+  /** Пункт меню «Ещё»: закрыть меню и сделать дело. */
+  const item = (icon: IconName, label: string, run: () => void, title?: string, danger = false) => (
+    <button
+      className={danger ? 'msg-menu-item danger' : 'msg-menu-item'}
+      type="button"
+      role="menuitem"
+      title={title}
+      onClick={() => {
+        setMore(null);
+        run();
+      }}
+    >
+      <Icon name={icon} size={18} />
+      {label}
+    </button>
+  );
 
   async function toggleLike() {
     if (!user) return;
@@ -403,46 +424,20 @@ function PostCard({ post, fresh, canDelete, openThread = false, highlight, onDel
               <span>{post.bookmarkedByMe ? 'Сохранено' : 'Сохранить'}</span>
             </button>
 
-            {canEdit && (
+            {hasMore && (
               <button
-                className="post-delete"
+                className="act post-more"
                 type="button"
-                title="Править можно двое суток после публикации"
-                onClick={() => {
-                  setEditError(null);
-                  setDraft(post.body);
+                aria-haspopup="menu"
+                aria-expanded={more != null}
+                title="Ещё"
+                onClick={(e) => {
+                  const r = e.currentTarget.getBoundingClientRect();
+                  setMore(more ? null : { x: r.left, y: r.bottom + 4 });
                 }}
               >
-                Изменить
-              </button>
-            )}
-
-            {canPin && (
-              <button
-                className="post-delete"
-                type="button"
-                title={post.pinned ? undefined : 'Запись встанет наверху профиля; прежняя закреплённая открепится'}
-                onClick={() => void togglePin()}
-              >
-                {post.pinned ? 'Открепить' : 'Закрепить'}
-              </button>
-            )}
-
-            {canContinue && (
-              <button className="post-delete" type="button" title="Следующая запись этой ветки" onClick={() => setContinuing(true)}>
-                Продолжить
-              </button>
-            )}
-
-            {canDelete && (
-              <button className="post-delete" type="button" onClick={() => onDelete(post.id)}>
-                Удалить
-              </button>
-            )}
-
-            {canReport && (
-              <button className="act-danger" type="button" onClick={() => setReporting(true)}>
-                Пожаловаться
+                <Icon name="more" size={18} />
+                <span className="sr-only">Действия с записью</span>
               </button>
             )}
 
@@ -489,6 +484,24 @@ function PostCard({ post, fresh, canDelete, openThread = false, highlight, onDel
               setQuoting(true);
             }}
           />
+        )}
+
+        {more && (
+          <PopupMenu at={more} label="Действия с записью" onClose={() => setMore(null)}>
+            {canEdit && item('edit', 'Изменить', () => {
+              setEditError(null);
+              setDraft(post.body);
+            }, 'Править можно двое суток после публикации')}
+            {canContinue && item('plus', 'Продолжить', () => setContinuing(true), 'Следующая запись этой ветки')}
+            {canPin && item(
+              'pin',
+              post.pinned ? 'Открепить' : 'Закрепить',
+              () => void togglePin(),
+              post.pinned ? undefined : 'Запись встанет наверху профиля; прежняя закреплённая открепится',
+            )}
+            {canDelete && item('trash', 'Удалить', () => onDelete(post.id), undefined, true)}
+            {canReport && item('flag', 'Пожаловаться', () => setReporting(true), undefined, true)}
+          </PopupMenu>
         )}
 
         {quoting && (
