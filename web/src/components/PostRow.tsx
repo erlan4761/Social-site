@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api, ApiError, type Author, type Post } from '../api';
+import { siteUrl } from './ShareLink';
 import { useSession } from '../session';
 import { highlight as markTerms } from '../highlight';
 import { fullDate, plural, timeAgo } from '../time';
@@ -140,6 +141,8 @@ function PostCard({ post, fresh, canDelete, openThread = false, highlight, onDel
   const [quoting, setQuoting] = useState(false);
   /** id опубликованной цитаты — когда ленты, куда её положить, рядом нет. */
   const [quoted, setQuoted] = useState<number | null>(null);
+  /** Что сказать после «Скопировать ссылку»; без буфера обмена — сама ссылка. */
+  const [linkNote, setLinkNote] = useState<string | null>(null);
   const [shareError, setShareError] = useState<string | null>(null);
   const [pinError, setPinError] = useState<string | null>(null);
   const [continuing, setContinuing] = useState(false);
@@ -158,8 +161,6 @@ function PostCard({ post, fresh, canDelete, openThread = false, highlight, onDel
   const profile = `/u/${author.username}`;
   // На свою запись жаловаться некому: сервер такую жалобу и не примет.
   const canReport = Boolean(user) && user?.id !== author.id;
-
-  const hasMore = canEdit || canPin || canContinue || canDelete || canReport;
 
   /** Пункт меню «Ещё»: закрыть меню и сделать дело. */
   const item = (icon: IconName, label: string, run: () => void, title?: string, danger = false) => (
@@ -234,6 +235,17 @@ function PostCard({ post, fresh, canDelete, openThread = false, highlight, onDel
     } catch (err) {
       onPatch(post.id, { repostedByMe: post.repostedByMe, repostCount });
       setShareError(err instanceof ApiError ? err.message : 'Не удалось сделать репост');
+    }
+  }
+
+  async function copyLink() {
+    const url = siteUrl(`/p/${post.id}`);
+    try {
+      await navigator.clipboard.writeText(url);
+      setLinkNote('Ссылка скопирована');
+      setTimeout(() => setLinkNote(null), 2500);
+    } catch {
+      setLinkNote(url);
     }
   }
 
@@ -424,22 +436,20 @@ function PostCard({ post, fresh, canDelete, openThread = false, highlight, onDel
               <span>{post.bookmarkedByMe ? 'Сохранено' : 'Сохранить'}</span>
             </button>
 
-            {hasMore && (
-              <button
-                className="act post-more"
-                type="button"
-                aria-haspopup="menu"
-                aria-expanded={more != null}
-                title="Ещё"
-                onClick={(e) => {
-                  const r = e.currentTarget.getBoundingClientRect();
-                  setMore(more ? null : { x: r.left, y: r.bottom + 4 });
-                }}
-              >
-                <Icon name="more" size={18} />
-                <span className="sr-only">Действия с записью</span>
-              </button>
-            )}
+            <button
+              className="act post-more"
+              type="button"
+              aria-haspopup="menu"
+              aria-expanded={more != null}
+              title="Ещё"
+              onClick={(e) => {
+                const r = e.currentTarget.getBoundingClientRect();
+                setMore(more ? null : { x: r.left, y: r.bottom + 4 });
+              }}
+            >
+              <Icon name="more" size={18} />
+              <span className="sr-only">Действия с записью</span>
+            </button>
 
             {/* Автору счётчик — кнопка статистики (и при нуле: посмотреть, что
                 пока никто не видел, — тоже ответ); остальным — тихое число. */}
@@ -488,6 +498,7 @@ function PostCard({ post, fresh, canDelete, openThread = false, highlight, onDel
 
         {more && (
           <PopupMenu at={more} label="Действия с записью" onClose={() => setMore(null)}>
+            {item('link', 'Скопировать ссылку', () => void copyLink(), post.author.private ? 'Откроется только у подписчиков' : 'Запись откроется и без входа')}
             {canEdit && item('edit', 'Изменить', () => {
               setEditError(null);
               setDraft(post.body);
@@ -534,6 +545,12 @@ function PostCard({ post, fresh, canDelete, openThread = false, highlight, onDel
         {quoted != null && (
           <p className="post-note" role="status">
             Цитата опубликована. <Link to={`/p/${quoted}`}>Открыть</Link>
+          </p>
+        )}
+
+        {linkNote && (
+          <p className="post-note" role="status">
+            {linkNote}
           </p>
         )}
 

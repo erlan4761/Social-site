@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { api, ApiError, type BannedUser, type ModerationAction, type ModerationItem } from '../api';
 import { Monogram } from '../components/Monogram';
 import { fullDate, plural, timeAgo } from '../time';
+import { usePageTitle } from '../pageTitle';
 
 /**
  * Панель модератора: жалобы по предметам — сколько, за что, что пишут
@@ -15,6 +16,7 @@ const RESOLUTIONS: Record<string, string> = { dismissed: 'оставлено', r
 const KINDS: Record<string, string> = { post: 'Запись', comment: 'Комментарий', user: 'Профиль' };
 
 export function Moderation() {
+  usePageTitle('Жалобы');
   const [tab, setTab] = useState<'open' | 'resolved' | 'banned'>('open');
   const [items, setItems] = useState<ModerationItem[] | null>(null);
   const [banned, setBanned] = useState<BannedUser[] | null>(null);

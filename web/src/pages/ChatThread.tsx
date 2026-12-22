@@ -743,7 +743,7 @@ function ChatView({ idParam }: { idParam: string }) {
         draft={{ kind: 'chat', target: chatId }}
         albums
         silent
-        placeholder="Сообщение в чат"
+        placeholder="Сообщение"
         onSchedule={async (text, at) => {
           await api.schedule('chat', chatId, text, at.toISOString());
           setScheduledVersion((n) => n + 1);

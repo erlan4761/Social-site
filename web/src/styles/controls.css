@@ -325,6 +325,7 @@ a.btn { display: inline-block; text-decoration: none; }
 }
 
 .empty.flush { margin-left: 0; }
+.empty-action { display: table; margin-top: var(--s-3); }
 
 .more { margin-left: calc(var(--avatar) + var(--avatar-gap)); }
 

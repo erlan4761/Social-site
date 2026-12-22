@@ -66,7 +66,9 @@ mark {
 /* Текст только для экранного диктора. */
 .sr-only {
   position: absolute;
-  width: 1px;
+  /* Правила форм («.field input» — во всю ширину) специфичнее: без !important
+     спрятанный выбор файла растягивал бы страницу вбок. */
+  width: 1px !important;
   height: 1px;
   padding: 0;
   margin: -1px;

@@ -5,6 +5,7 @@ import { api, ApiError, type User } from '../api';
 import { QrCode } from '../components/QrCode';
 import { EMPTY_PHONE, PhoneField } from '../components/PhoneField';
 import { formatPhone, toE164 } from '../phone';
+import { usePageTitle } from '../pageTitle';
 import { useSession } from '../session';
 
 /**
@@ -51,8 +52,13 @@ type Sent = Awaited<ReturnType<typeof requestCode>>;
 
 const errorText = (err: unknown) => (err instanceof ApiError ? err.message : 'Не получилось. Попробуйте ещё раз.');
 
+/** Два адреса одного экрана — для маршрутов. */
+export const Login = () => <Auth mode="login" />;
+export const Register = () => <Auth mode="register" />;
+
 export function Auth({ mode }: { mode: 'login' | 'register' }) {
   const { user, ready, setUser } = useSession();
+  usePageTitle(mode === 'register' ? 'Регистрация' : 'Вход');
   const navigate = useNavigate();
   const target = backTo(useLocation().state);
   const [step, setStep] = useState<Step>({ kind: 'start', via: 'email' });

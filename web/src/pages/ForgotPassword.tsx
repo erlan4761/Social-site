@@ -2,8 +2,10 @@ import { useState } from 'react';
 import type { FormEvent } from 'react';
 import { Link } from 'react-router-dom';
 import { api, ApiError } from '../api';
+import { usePageTitle } from '../pageTitle';
 
 export function ForgotPassword() {
+  usePageTitle('Сброс пароля');
   const [email, setEmail] = useState('');
   const [sent, setSent] = useState<string | null>(null);
   const [demoLink, setDemoLink] = useState<string | null>(null);

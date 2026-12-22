@@ -11,6 +11,7 @@ import { searchTerms } from '../highlight';
 import { dialOf, formatPhone, looksLikePhone } from '../phone';
 import { useSession } from '../session';
 import { plural } from '../time';
+import { usePageTitle } from '../pageTitle';
 
 /** Люди здесь — короткая подсказка сбоку от главного: их полный список живёт
  *  в выпадающем поиске в шапке, и второй бесконечной ленты тут не нужно. */
@@ -21,6 +22,7 @@ const PEOPLE_LIMIT = 5;
 const QUERY_LIMIT = 100;
 
 export function Search() {
+  usePageTitle('Поиск');
   const [params] = useSearchParams();
   const { user } = useSession();
   const query = (params.get('q') ?? '').trim().slice(0, QUERY_LIMIT);

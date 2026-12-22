@@ -6,6 +6,7 @@ import { api, ApiError, type Notification as NotificationItem } from '../api';
 import { Monogram } from '../components/Monogram';
 import { useSession } from '../session';
 import { fullDate, timeAgo } from '../time';
+import { usePageTitle } from '../pageTitle';
 
 /** Куда ведёт событие. Предмет разговора может быть удалён к моменту
  *  прочтения — тогда остаётся хотя бы профиль того, кто его вызвал. */
@@ -86,6 +87,7 @@ function quoteOf(event: NotificationItem) {
 }
 
 export function Notifications() {
+  usePageTitle('События');
   const { setNotifUnread, refreshBadges } = useSession();
 
   const [events, setEvents] = useState<NotificationItem[] | null>(null);

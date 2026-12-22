@@ -61,11 +61,12 @@
 }
 
 .page-title {
-  font-size: var(--t-meta);
-  font-weight: 600;
-  color: var(--ink-2);
+  font-size: var(--t-h2);
+  line-height: var(--lh-h2);
+  letter-spacing: var(--tr-h2);
+  font-weight: 700;
+  color: var(--ink);
   margin: 0 0 var(--s-5);
-  letter-spacing: 0;
 }
 
 /* Одиночный экран без оболочки: вход, регистрация, 404. */
@@ -397,7 +398,7 @@
 }
 
 /* ─ Правая зона ───────────────────────────────────────────────────────
-   Только честные данные: кто вы, ваши счётчики, блок от экрана и подпись.
+   Кто вы, блок от экрана, популярные теги, кого почитать и подпись.
    Нечем наполнить — карточки просто нет. */
 .aside {
   position: sticky;
@@ -477,34 +478,6 @@
   -webkit-line-clamp: 3;
   overflow: hidden;
 }
-
-.aside-links {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: grid;
-  gap: 0.125rem;
-}
-
-.aside-links a {
-  display: flex;
-  align-items: center;
-  gap: var(--s-3);
-  padding: 0.4375rem var(--s-2);
-  border-radius: var(--r-sm);
-  color: var(--ink-2);
-  text-decoration: none;
-  font-size: var(--t-body);
-  font-weight: 500;
-  transition:
-    background var(--dur-1) var(--ease),
-    color var(--dur-1) var(--ease);
-}
-
-.aside-links a:hover { background: var(--surface-2); color: var(--ink); }
-.aside-links .ico { flex: none; color: var(--ink-3); }
-.aside-links a:hover .ico { color: var(--accent); }
-.aside-links .badge { margin-left: auto; }
 
 .aside-foot {
   margin: var(--s-1) 0 0;
@@ -622,19 +595,24 @@
 @media (max-width: 46rem) {
   .shell { padding: 0; }
 
-  .topbar {
-    flex-wrap: wrap;
-    row-gap: var(--s-2);
-    padding: 0.625rem 1.125rem;
-  }
-
-  /* Логотип, тема и аватар делят верхнюю строку, поиск забирает вторую
-     целиком: на 375 px в одну строку это не влезает ни при каком шрифте. */
-  .topbar .wordmark { margin-right: auto; }
-  .topbar-search { order: 3; flex-basis: 100%; }
+  /* Логотип, поиск и аватар — одной строкой: тема на телефоне ушла в меню. */
+  .topbar { padding: 0.625rem 1.125rem; }
 
   .main {
     padding: var(--s-5) 1.125rem
       calc(var(--tabbar-h) + var(--s-6) + env(safe-area-inset-bottom, 0px));
   }
+}
+
+/* ─ Гость ─────────────────────────────────────────────────────────────
+   Одна колонка на любой ширине: разделов у гостя нет, есть то, что ему
+   прислали, и вход. */
+.shell.guest {
+  grid-template-columns: minmax(0, 1fr);
+  max-width: calc(var(--col-feed) + var(--s-5) * 2);
+  margin-inline: auto;
+}
+.shell.guest .topbar .wordmark { margin-right: auto; }
+@media (min-width: 46.001rem) {
+  .shell.guest .topbar { margin-inline: 0; padding-inline: 0; background: var(--canvas); backdrop-filter: none; }
 }

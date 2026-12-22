@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { api, ApiError } from '../api';
+import { usePageTitle } from '../pageTitle';
 
 /**
  * Телефон подтверждает вход на компьютере — сюда ведёт QR-код. Подтверждение
@@ -8,6 +9,7 @@ import { api, ApiError } from '../api';
  * аккаунт того, кто неосторожно навёл камеру.
  */
 export function QrApprove() {
+  usePageTitle('Вход на другом устройстве');
   const { token = '' } = useParams();
   const [device, setDevice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);

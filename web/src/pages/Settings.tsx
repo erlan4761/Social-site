@@ -9,6 +9,7 @@ import { EMPTY_PHONE, PhoneField } from '../components/PhoneField';
 import { formatPhone, toE164 } from '../phone';
 import { TwoFactorSettings } from '../components/TwoFactorSettings';
 import { fullDate, joinedOn, plural, timeAgo } from '../time';
+import { usePageTitle } from '../pageTitle';
 
 type Choice = { value: LastSeenPrivacy; title: string; hint: string };
 
@@ -38,6 +39,7 @@ const errorText = (err: unknown, fallback: string) => (err instanceof ApiError ?
  * там его и видно, и отсюда туда ведёт ссылка.
  */
 export function Settings() {
+  usePageTitle('Настройки');
   const { user } = useSession();
   const [account, setAccount] = useState<AccountSettings | null>(null);
   const [renaming, setRenaming] = useState(false);

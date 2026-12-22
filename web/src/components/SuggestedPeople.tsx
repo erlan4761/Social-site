@@ -7,6 +7,11 @@ import { Monogram } from './Monogram';
 
 /** «Скрыть» прячет блок на неделю — в этом браузере: это удобство, а не настройка аккаунта. */
 const HIDE_KEY = 'duet:suggestions-hidden-until';
+/** Подписались или отписались в подсказке — «С чего начать» пересчитает сделанное. */
+export const FOLLOWED_EVENT = 'duet:followed';
+type Followed = Pick<Suggestion, 'id' | 'followedByMe' | 'requestedByMe'>;
+/** В правой колонке — короче: список там рядом с лентой, а не вместо неё. */
+const ASIDE_MAX = 3;
 const HIDE_MS = 7 * 24 * 60 * 60_000;
 
 function hiddenNow() {
@@ -38,14 +43,15 @@ function People() {
 /**
  * «Кого почитать» — пять человек, на которых вы ещё не подписаны: сперва те,
  * кого читают ваши подписки. В ленте — строкой на «хребте» (`rail`), в поиске
- * — простым блоком (`plain`). Подписались — человек остаётся в списке с «Вы
+ * — простым блоком (`plain`), справа — карточкой покороче (`aside`), внутри «С
+ * чего начать» — одним списком (`bare`): там его открыли сами, и «Скрыть» не действует. Подписались — человек остаётся в списке с «Вы
  * подписаны», чтобы можно было передумать. Пусто или скрыто — блока нет.
  */
-export function SuggestedPeople({ variant = 'rail' }: { variant?: 'rail' | 'plain' }) {
+export function SuggestedPeople({ variant = 'rail' }: { variant?: 'rail' | 'plain' | 'aside' | 'bare' }) {
   const { user } = useSession();
   const titleId = useId();
   const [people, setPeople] = useState<Suggestion[] | null>(null);
-  const [hidden, setHidden] = useState(hiddenNow);
+  const [hidden, setHidden] = useState(() => variant !== 'bare' && hiddenNow());
   const [busy, setBusy] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -55,7 +61,7 @@ export function SuggestedPeople({ variant = 'rail' }: { variant?: 'rail' | 'plai
     api
       .suggestions()
       .then((res) => {
-        if (!cancelled) setPeople(res.users);
+        if (!cancelled) setPeople(variant === 'aside' ? res.users.slice(0, ASIDE_MAX) : res.users);
       })
       .catch(() => {
         if (!cancelled) setPeople([]);
@@ -63,7 +69,17 @@ export function SuggestedPeople({ variant = 'rail' }: { variant?: 'rail' | 'plai
     return () => {
       cancelled = true;
     };
-  }, [hidden]);
+  }, [hidden, variant]);
+
+  // Блок бывает на экране дважды — в ленте и в правой колонке: оба должны знать о подписке.
+  useEffect(() => {
+    const sync = (e: Event) => {
+      const change = (e as CustomEvent<Followed>).detail;
+      if (change) setPeople((list) => list?.map((x) => (x.id === change.id ? { ...x, ...change } : x)) ?? list);
+    };
+    window.addEventListener(FOLLOWED_EVENT, sync);
+    return () => window.removeEventListener(FOLLOWED_EVENT, sync);
+  }, []);
 
   if (hidden || !people || people.length === 0) return null;
 
@@ -73,9 +89,8 @@ export function SuggestedPeople({ variant = 'rail' }: { variant?: 'rail' | 'plai
     try {
       // Закрытый профиль отвечает заявкой — её отзывает та же кнопка.
       const res = await api.setFollow(p.username, !(p.followedByMe || p.requestedByMe));
-      setPeople(
-        (list) => list?.map((x) => (x.id === p.id ? { ...x, followedByMe: res.followedByMe, requestedByMe: Boolean(res.requested) } : x)) ?? list,
-      );
+      const detail: Followed = { id: p.id, followedByMe: res.followedByMe, requestedByMe: Boolean(res.requested) };
+      window.dispatchEvent(new CustomEvent(FOLLOWED_EVENT, { detail }));
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Не удалось подписаться');
     } finally {
@@ -92,16 +107,8 @@ export function SuggestedPeople({ variant = 'rail' }: { variant?: 'rail' | 'plai
     setHidden(true);
   }
 
-  const body = (
+  const list = (
     <>
-      <div className="suggest-head">
-        <h2 className="suggest-title" id={titleId}>
-          Кого почитать
-        </h2>
-        <button className="post-delete" type="button" title="Спрятать на неделю" onClick={hide}>
-          Скрыть
-        </button>
-      </div>
       <ul className="follow-people">
         {people.map((p) => (
           <li key={p.id}>
@@ -114,7 +121,7 @@ export function SuggestedPeople({ variant = 'rail' }: { variant?: 'rail' | 'plai
             </Link>
             {user && (
               <button
-                className={p.followedByMe || p.requestedByMe ? 'btn ghost small' : 'btn small'}
+                className={variant === 'aside' || p.followedByMe || p.requestedByMe ? 'btn ghost small' : 'btn small'}
                 type="button"
                 disabled={busy === p.id}
                 aria-label={p.followedByMe ? `Отписаться от ${p.displayName}` : `Подписаться на ${p.displayName}`}
@@ -129,6 +136,21 @@ export function SuggestedPeople({ variant = 'rail' }: { variant?: 'rail' | 'plai
       {error && <p className="error">{error}</p>}
     </>
   );
+  if (variant === 'bare') return <div className="suggest-bare">{list}</div>;
+
+  const body = (
+    <>
+      <div className="suggest-head">
+        <h2 className="suggest-title" id={titleId}>
+          Кого почитать
+        </h2>
+        <button className="post-delete" type="button" title="Спрятать на неделю" onClick={hide}>
+          Скрыть
+        </button>
+      </div>
+      {list}
+    </>
+  );
 
   return variant === 'rail' ? (
     <section className="rail-row suggest-row" aria-labelledby={titleId}>
@@ -138,7 +160,7 @@ export function SuggestedPeople({ variant = 'rail' }: { variant?: 'rail' | 'plai
       <div>{body}</div>
     </section>
   ) : (
-    <section className="suggest-plain" aria-labelledby={titleId}>
+    <section className={variant === 'aside' ? 'aside-card suggest-aside' : 'suggest-plain'} aria-labelledby={titleId}>
       {body}
     </section>
   );

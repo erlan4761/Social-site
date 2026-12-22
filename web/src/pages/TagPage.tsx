@@ -5,6 +5,7 @@ import { PostRow } from '../components/PostRow';
 import { TrendingTags } from '../components/TrendingTags';
 import { TagFollowButton } from '../components/FollowedTags';
 import { tagFromParam } from '../hashtags';
+import { usePageTitle } from '../pageTitle';
 import { useSession } from '../session';
 import { plural } from '../time';
 import { usePostStream } from '../usePostStream';
@@ -17,6 +18,7 @@ export function TagPage() {
 }
 
 function BadTag() {
+  usePageTitle('Тег');
   return (
     <>
       <div className="events-top">
@@ -52,6 +54,7 @@ function TagFeed({ tag, raw }: { tag: string; raw: string }) {
   }, [tag]);
 
   const label = info?.label ?? raw.replace(/^#/, '').toLowerCase();
+  usePageTitle(`#${label}`);
 
   return (
     <>
@@ -59,9 +62,11 @@ function TagFeed({ tag, raw }: { tag: string; raw: string }) {
         <h1 className="page-title tag-title">#{label}</h1>
         <span className="tag-head-actions">
           {user && <TagFollowButton tag={tag} initial={Boolean(info?.followedByMe)} />}
-          <Link className="btn ghost small" to="/">
-            Вернуться в ленту
-          </Link>
+          {user && (
+            <Link className="btn ghost small" to="/">
+              Вернуться в ленту
+            </Link>
+          )}
         </span>
       </div>
 

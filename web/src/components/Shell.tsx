@@ -1,53 +1,20 @@
-import {
-  createContext,
-  useCallback,
-  useContext,
-  useEffect,
-  useRef,
-  useState,
-  useSyncExternalStore,
-} from 'react';
+import { createContext, Suspense, useContext, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { CallProvider } from '../calls';
-import { Link, NavLink, Outlet, useMatch, useNavigate } from 'react-router-dom';
+import { Link, NavLink, Outlet, useLocation, useMatch, useNavigate } from 'react-router-dom';
 import { Icon, type IconName } from './Icon';
 import { Monogram } from './Monogram';
 import { SearchBox } from './SearchBox';
+import { SuggestedPeople } from './SuggestedPeople';
+import { TrendingTags } from './TrendingTags';
+import { PageBoundary } from '../lazyPage';
+import { useTitleCount } from '../pageTitle';
 import { useSession } from '../session';
 import { readTheme, setTheme, THEME_CHOICES, THEME_LABELS, type ThemeChoice } from '../theme';
+import { PHONE, useMedia, WIDE } from '../useMedia';
 
 const REPO = 'https://github.com/erlan4761/Social-site';
-
-/* Точки перелома — те же три, что записаны в дизайн-системе. В CSS они
-   повторены числами: медиазапросы не умеют читать кастомные свойства.
-     < 46rem   телефон  — одна колонка, липкая шапка, нижний таб-бар;
-     46…78rem  планшет  — узкая полоса иконок, липкая шапка, правой зоны нет;
-     >= 78rem  десктоп  — три зоны.
-   Зачем это ещё и в JS, а не только в CSS: чтобы в DOM существовала ровно
-   одна навигация. Спрятанный display:none дубль не читает диктор, но он
-   мешает и тестам, и будущему слоту правой зоны (архив из FE-04 обязан
-   рендериться один раз). */
-const WIDE = '(min-width: 78rem)';
-const PHONE = '(max-width: 46rem)';
-
-function useMedia(query: string): boolean {
-  const subscribe = useCallback(
-    (notify: () => void) => {
-      if (typeof matchMedia !== 'function') return () => {};
-      const media = matchMedia(query);
-      media.addEventListener('change', notify);
-      return () => media.removeEventListener('change', notify);
-    },
-    [query],
-  );
-
-  return useSyncExternalStore(
-    subscribe,
-    () => (typeof matchMedia === 'function' ? matchMedia(query).matches : false),
-    () => false,
-  );
-}
 
 /* ─ Слот правой зоны ───────────────────────────────────────────────────
    Экран может отдать в правую колонку свой блок (FE-04 — панель «Архив»).
@@ -248,9 +215,13 @@ function ShellLayout() {
   // Мессенджер забирает себе всю ширину справа от навигации: две его колонки
   // и есть содержимое экрана. Открытая переписка на телефоне — весь экран,
   // без шапки и таб-бара, как в любом мессенджере.
+  const { pathname } = useLocation();
+  const searching = useMatch('/search') != null;
+  const tagPage = useMatch('/tag/:tag') != null;
   const messenger = useMatch('/messages/*') != null;
   const conversation = useMatch('/messages/:first/*') != null;
   const fullscreenChat = phone && conversation;
+  useTitleCount(unreadTotal + notifUnread);
 
   const items: NavItem[] = [
     { to: '/', end: true, label: 'Лента', icon: 'feed' },
@@ -293,8 +264,9 @@ function ShellLayout() {
             <div className="topbar-search">
               <SearchBox />
             </div>
-            <ThemeToggle compact />
-            <UserMenu withTheme={false} variant="button" />
+            {/* На телефоне тема живёт в меню: в шапке ей место уступает поиск. */}
+            {!phone && <ThemeToggle compact />}
+            <UserMenu withTheme={phone} variant="button" />
           </header>
         )}
 
@@ -352,7 +324,11 @@ function ShellLayout() {
 
         <main className="main" id="content" tabIndex={-1}>
           <AsideSlotContext.Provider value={asideSlot}>
-            <Outlet />
+            <PageBoundary at={pathname}>
+              <Suspense fallback={<p className="empty flush">Загружаю…</p>}>
+                <Outlet />
+              </Suspense>
+            </PageBoundary>
           </AsideSlotContext.Provider>
         </main>
 
@@ -374,35 +350,13 @@ function ShellLayout() {
               {user.bio ? <p className="me-bio">{user.bio}</p> : null}
             </div>
 
-            <div className="aside-card">
-              <h2 className="aside-title">Коротко</h2>
-              <ul className="aside-links">
-                <li>
-                  <Link to="/messages">
-                    <Icon name="message" />
-                    Сообщения
-                    {unreadTotal > 0 && <NavBadge count={unreadTotal} hint="непрочитанных" />}
-                  </Link>
-                </li>
-                <li>
-                  <Link to="/notifications">
-                    <Icon name="bell" />
-                    События
-                    {notifUnread > 0 && <NavBadge count={notifUnread} hint="новых" />}
-                  </Link>
-                </li>
-                <li>
-                  <Link to="/bookmarks">
-                    <Icon name="bookmark" />
-                    Закладки
-                  </Link>
-                </li>
-              </ul>
-            </div>
-
             {/* Сюда экраны отдают свой блок через <AsideSlot>. Пустым не
                 висит: без содержимого у него нулевая высота и нет рамки. */}
             <div className="aside-slot" ref={setAsideSlot} />
+
+            {/* В поиске и на странице тега то же самое уже стоит в основной колонке. */}
+            {!searching && !tagPage && <TrendingTags variant="aside" />}
+            {!searching && <SuggestedPeople variant="aside" />}
 
             <p className="aside-foot">
               Duet — социальная сеть и мессенджер.{' '}
